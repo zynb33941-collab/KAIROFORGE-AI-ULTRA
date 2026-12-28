@@ -55,7 +55,10 @@ jobs:
         working-directory: android
         run: |
           java -version
-          ./gradlew --no-daemon --version | grep -E '^JVM: 21([.]|$)'
+          gradle_info="$(./gradlew --no-daemon -Dorg.gradle.java.home="$JAVA_HOME" --version)"
+          printf '%s\n' "$gradle_info"
+          printf '%s\n' "$gradle_info" | grep -Eq '^Launcher JVM:[[:space:]]+21([.]|$)'
+          printf '%s\n' "$gradle_info" | grep '^Daemon JVM:' | grep -Fq "$JAVA_HOME"
 
       - name: Build debug APK
         working-directory: android
