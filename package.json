@@ -16,8 +16,8 @@
     "android:build": "npm run android:sync && cd android && ./gradlew assembleDebug"
   },
   "dependencies": {
-    "@capacitor/android": "^7.4.4",
-    "@capacitor/core": "^7.4.4",
+    "@capacitor/android": "6.2.4",
+    "@capacitor/core": "6.2.4",
     "bcryptjs": "^3.0.2",
     "cors": "^2.8.5",
     "express": "^5.1.0",
@@ -27,7 +27,7 @@
     "multer": "^2.0.2"
   },
   "devDependencies": {
-    "@capacitor/cli": "^7.4.4",
+    "@capacitor/cli": "7.5.0",
     "concurrently": "^9.2.1",
     "vite": "^7.1.7"
   }
