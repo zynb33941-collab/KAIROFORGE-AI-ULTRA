@@ -9,12 +9,23 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomBytes } from "node:crypto";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
 const env = process.env;
 const port = Number(env.PORT || 8787);
-const jwtSecret = env.JWT_SECRET || "development-only-change-this-secret";
+const isProduction = env.NODE_ENV === "production";
+if (isProduction && (!env.JWT_SECRET || env.JWT_SECRET.length < 32)) {
+  throw new Error("Production requires a JWT_SECRET of at least 32 characters");
+}
+if (isProduction && !env.APP_ORIGIN) {
+  throw new Error("Production requires APP_ORIGIN to restrict cross-origin API access");
+}
+const jwtSecret = env.JWT_SECRET || randomBytes(32).toString("base64url");
+const allowedOrigins = env.APP_ORIGIN
+  ? env.APP_ORIGIN.split(",").map((origin) => origin.trim()).filter(Boolean)
+  : ["http://localhost:5173","http://127.0.0.1:5173","https://localhost","capacitor://localhost"];
 const databasePath = path.resolve(root, env.DATABASE_PATH || "./data/kairoforge.sqlite");
 fs.mkdirSync(path.dirname(databasePath), {recursive:true});
 const db = new DatabaseSync(databasePath);
@@ -73,6 +84,14 @@ db.exec(`
     reviewed_at TEXT,
     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
   );
+  CREATE TABLE IF NOT EXISTS video_jobs (
+    job_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    conversation_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+  );
   CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     actor_id INTEGER,
@@ -86,12 +105,12 @@ db.exec(`
 async function seedOwner() {
   if (!env.OWNER_EMAIL || !env.OWNER_PASSWORD) return;
   const email = env.OWNER_EMAIL.trim().toLowerCase();
+  const passwordHash = await bcrypt.hash(env.OWNER_PASSWORD, 12);
   const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
   if (existing) {
-    db.prepare("UPDATE users SET role = 'owner', plan = 'owner' WHERE id = ?").run(existing.id);
+    db.prepare("UPDATE users SET password_hash = ?, role = 'owner', plan = 'owner' WHERE id = ?").run(passwordHash,existing.id);
     return;
   }
-  const passwordHash = await bcrypt.hash(env.OWNER_PASSWORD, 12);
   db.prepare(
     "INSERT INTO users(name,email,password_hash,role,plan) VALUES(?,?,?,?,?)"
   ).run("Owner", email, passwordHash, "owner", "owner");
@@ -101,7 +120,9 @@ const app = express();
 app.disable("x-powered-by");
 app.use(helmet({contentSecurityPolicy:false, crossOriginEmbedderPolicy:false}));
 app.use(cors({
-  origin: env.APP_ORIGIN ? env.APP_ORIGIN.split(",").map((item) => item.trim()) : true,
+  origin(origin,callback) {
+    callback(null,!origin || allowedOrigins.includes(origin));
+  },
   credentials:true,
 }));
 app.use(express.json({limit:"2mb"}));
@@ -110,6 +131,13 @@ app.use("/api/", rateLimit({
   limit: 120,
   standardHeaders:true,
   legacyHeaders:false,
+}));
+app.use("/api/auth/", rateLimit({
+  windowMs:15 * 60 * 1000,
+  limit:20,
+  standardHeaders:true,
+  legacyHeaders:false,
+  message:{error:"Too many authentication attempts. Try again later."},
 }));
 
 const upload = multer({
@@ -151,20 +179,36 @@ function getOrCreateUsage(userId) {
   return db.prepare("SELECT count FROM usage WHERE user_id = ? AND date = ?").get(userId,date);
 }
 
-function enforceUsage(user, res) {
+function reserveUsage(user, res) {
   if (user.plan !== "free") return true;
-  const usage = getOrCreateUsage(user.id);
-  if (usage.count >= 5) {
+  const date = today();
+  db.prepare("INSERT OR IGNORE INTO usage(user_id,date,count) VALUES(?,?,0)").run(user.id,date);
+  const result = db.prepare(
+    "UPDATE usage SET count = count + 1 WHERE user_id = ? AND date = ? AND count < 5"
+  ).run(user.id,date);
+  if (!result.changes) {
     res.status(429).json({error:"The free daily limit of 5 uses has been reached. Try again tomorrow."});
     return false;
   }
   return true;
 }
 
-function consumeUsage(user) {
+function releaseUsage(user) {
   if (user.plan !== "free") return;
   const date = today();
-  db.prepare("UPDATE usage SET count = count + 1 WHERE user_id = ? AND date = ?").run(user.id,date);
+  db.prepare("UPDATE usage SET count = MAX(0,count - 1) WHERE user_id = ? AND date = ?").run(user.id,date);
+}
+
+function inTransaction(operation) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = operation();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 function audit(actorId, action, targetId = null, details = null) {
@@ -174,11 +218,17 @@ function audit(actorId, action, targetId = null, details = null) {
 }
 
 app.get("/api/health", (_req, res) => {
-  res.json({
+  try {
+    db.prepare("SELECT 1").get();
+    res.json({
     status:"ok",
+    database:"ok",
     geminiConfigured:Boolean(env.GEMINI_API_KEY),
     openAiConfigured:Boolean(env.OPENAI_API_KEY),
-  });
+    });
+  } catch (error) {
+    res.status(503).json({status:"unavailable",database:"error",error:error.message});
+  }
 });
 
 app.post("/api/auth/register", async (req, res) => {
@@ -192,10 +242,9 @@ app.post("/api/auth/register", async (req, res) => {
     return res.status(409).json({error:"An account with this email already exists"});
   }
   const passwordHash = await bcrypt.hash(password, 12);
-  const isOwner = Boolean(env.OWNER_EMAIL && email === env.OWNER_EMAIL.trim().toLowerCase());
   const result = db.prepare(
     "INSERT INTO users(name,email,password_hash,role,plan) VALUES(?,?,?,?,?)"
-  ).run(name,email,passwordHash,isOwner ? "owner":"user",isOwner ? "owner":"free");
+  ).run(name,email,passwordHash,"user","free");
   const user = db.prepare("SELECT id,name,email,role,plan,points FROM users WHERE id = ?").get(result.lastInsertRowid);
   audit(user.id,"account.registered",user.id,{email});
   res.status(201).json({token:userToken(user),user});
@@ -293,7 +342,8 @@ async function generateText(prompt) {
 app.post("/api/chat", authRequired, async (req,res) => {
   const prompt = String(req.body.prompt || "").trim();
   if (!prompt) return res.status(400).json({error:"Prompt is required"});
-  if (!enforceUsage(req.user,res)) return;
+  if (prompt.length > 20000) return res.status(413).json({error:"Prompt exceeds the 20,000 character limit"});
+  if (!reserveUsage(req.user,res)) return;
   const modePrompts = {
     writing:"You are a professional writing assistant. Improve clarity and preserve the user's intent.",
     coding:"You are a senior software engineer. Give correct, secure, practical code guidance.",
@@ -301,15 +351,17 @@ app.post("/api/chat", authRequired, async (req,res) => {
     math:"You are a patient mathematics and school tutor. Explain steps clearly.",
   };
   const prefix = modePrompts[req.body.mode] ? `${modePrompts[req.body.mode]}\n\n` : "";
+  let providerSucceeded = false;
   try {
     const text = await generateText(prefix + prompt);
+    providerSucceeded = true;
     const conversationId = conversationForUser(req.user.id,req.body.conversationId,prompt.slice(0,60));
     db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"user",prompt);
     db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"assistant",text);
-    consumeUsage(req.user);
     audit(req.user.id,"ai.chat",conversationId,{mode:req.body.mode || "chat"});
     res.json({text,conversationId});
   } catch (error) {
+    if (!providerSucceeded) releaseUsage(req.user);
     res.status(error.status || 502).json({error:error.message});
   }
 });
@@ -317,26 +369,35 @@ app.post("/api/chat", authRequired, async (req,res) => {
 app.post("/api/analyze", authRequired, upload.single("file"), async (req,res) => {
   const prompt = String(req.body.prompt || "Analyze this file in detail.").trim();
   if (!req.file) return res.status(400).json({error:"A file is required"});
-  if (!enforceUsage(req.user,res)) return;
+  if (prompt.length > 20000) return res.status(413).json({error:"Prompt exceeds the 20,000 character limit"});
+  const isImageOrPdf = req.file.mimetype.startsWith("image/") || req.file.mimetype === "application/pdf";
+  const isText = req.file.mimetype.startsWith("text/") ||
+    /\.(txt|md|csv|json|js|ts|html|css|xml|yaml|yml)$/i.test(req.file.originalname);
+  if (!isImageOrPdf && !isText) {
+    return res.status(415).json({error:"This file type is not supported for direct document analysis"});
+  }
+  if (isImageOrPdf && !env.GEMINI_API_KEY) {
+    return res.status(503).json({error:"Image and PDF analysis requires GEMINI_API_KEY"});
+  }
+  if (!reserveUsage(req.user,res)) return;
+  let providerSucceeded = false;
   try {
     let text;
-    if (req.file.mimetype.startsWith("image/") || req.file.mimetype === "application/pdf") {
+    if (isImageOrPdf) {
       text = await callGemini(prompt,[{
         inlineData:{mimeType:req.file.mimetype,data:req.file.buffer.toString("base64")},
       }]);
     } else {
-      const isText = req.file.mimetype.startsWith("text/") ||
-        /\.(txt|md|csv|json|js|ts|html|css|xml|yaml|yml)$/i.test(req.file.originalname);
-      if (!isText) return res.status(415).json({error:"This file type is not supported for direct document analysis"});
       text = await generateText(`Analyze the following uploaded file named "${req.file.originalname}".\n\n${req.file.buffer.toString("utf8").slice(0,150000)}\n\nUser request: ${prompt}`);
     }
+    providerSucceeded = true;
     const conversationId = conversationForUser(req.user.id,req.body.conversationId,`Analysis: ${req.file.originalname}`);
     db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"user",`[File: ${req.file.originalname}] ${prompt}`);
     db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"assistant",text);
-    consumeUsage(req.user);
     audit(req.user.id,"file.analyzed",conversationId,{fileName:req.file.originalname});
     res.json({text,conversationId});
   } catch (error) {
+    if (!providerSucceeded) releaseUsage(req.user);
     res.status(error.status || 502).json({error:error.message});
   }
 });
@@ -344,10 +405,12 @@ app.post("/api/analyze", authRequired, upload.single("file"), async (req,res) =>
 app.post("/api/image", authRequired, async (req,res) => {
   const prompt = String(req.body.prompt || "").trim();
   if (!prompt) return res.status(400).json({error:"Image description is required"});
-  if (!enforceUsage(req.user,res)) return;
+  if (prompt.length > 20000) return res.status(413).json({error:"Prompt exceeds the 20,000 character limit"});
   if (!env.OPENAI_API_KEY) {
     return res.status(503).json({error:"Image generation is not configured. Add OPENAI_API_KEY to the server environment."});
   }
+  if (!reserveUsage(req.user,res)) return;
+  let providerSucceeded = false;
   try {
     const response = await fetch("https://api.openai.com/v1/images/generations",{
       method:"POST",
@@ -367,13 +430,14 @@ app.post("/api/image", authRequired, async (req,res) => {
     if (!item) throw new Error("The image provider returned no image");
     const imageUrl = item.url || (item.b64_json ? `data:image/png;base64,${item.b64_json}` : "");
     if (!imageUrl) throw new Error("The image provider returned an unsupported response");
+    providerSucceeded = true;
     const conversationId = conversationForUser(req.user.id,req.body.conversationId,"Image generation");
     db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"user",`Generate image: ${prompt}`);
     db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"assistant",`![Generated image](${imageUrl})`);
-    consumeUsage(req.user);
     audit(req.user.id,"image.generated",conversationId);
     res.json({imageUrl,conversationId});
   } catch (error) {
+    if (!providerSucceeded) releaseUsage(req.user);
     res.status(error.status || 502).json({error:error.message});
   }
 });
@@ -381,10 +445,12 @@ app.post("/api/image", authRequired, async (req,res) => {
 app.post("/api/video", authRequired, async (req,res) => {
   const prompt = String(req.body.prompt || "").trim();
   if (!prompt) return res.status(400).json({error:"Video description is required"});
-  if (!enforceUsage(req.user,res)) return;
+  if (prompt.length > 20000) return res.status(413).json({error:"Prompt exceeds the 20,000 character limit"});
   if (!env.OPENAI_API_KEY) {
     return res.status(503).json({error:"Video generation is not configured. Add OPENAI_API_KEY to the server environment."});
   }
+  if (!reserveUsage(req.user,res)) return;
+  let providerSucceeded = false;
   try {
     const response = await fetch("https://api.openai.com/v1/videos",{
       method:"POST",
@@ -402,12 +468,13 @@ app.post("/api/video", authRequired, async (req,res) => {
     const data = await response.json();
     if (!response.ok) throw new Error(data.error?.message || `Video generation failed (${response.status})`);
     if (!data.id) throw new Error("Video generation started but no job ID was returned");
+    providerSucceeded = true;
     const conversationId = conversationForUser(req.user.id,req.body.conversationId,"Video generation");
+    db.prepare("INSERT INTO video_jobs(job_id,user_id,conversation_id) VALUES(?,?,?)").run(data.id,req.user.id,conversationId);
     db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"user",`Generate video: ${prompt}`);
     db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"assistant",`Video generation job ${data.id} started.`);
-    consumeUsage(req.user);
     audit(req.user.id,"video.started",conversationId,{jobId:data.id});
-    res.json({
+    res.status(202).json({
       videoUrl:null,
       jobId:data.id,
       status:data.status || "queued",
@@ -415,19 +482,49 @@ app.post("/api/video", authRequired, async (req,res) => {
       conversationId,
     });
   } catch (error) {
+    if (!providerSucceeded) releaseUsage(req.user);
     res.status(error.status || 502).json({error:error.message});
   }
 });
 
 app.get("/api/video/:id", authRequired, async (req,res) => {
   if (!env.OPENAI_API_KEY) return res.status(503).json({error:"OPENAI_API_KEY is not configured"});
+  const job = db.prepare("SELECT job_id FROM video_jobs WHERE job_id = ? AND user_id = ?").get(req.params.id,req.user.id);
+  if (!job) return res.status(404).json({error:"Video job not found"});
   try {
     const response = await fetch(`https://api.openai.com/v1/videos/${encodeURIComponent(req.params.id)}`,{
       headers:{Authorization:`Bearer ${env.OPENAI_API_KEY}`},
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error?.message || `Could not retrieve video job (${response.status})`);
-    res.json({id:data.id,status:data.status,progress:data.progress,expiresAt:data.expires_at});
+    res.json({
+      id:data.id,
+      status:data.status,
+      progress:data.progress,
+      expiresAt:data.expires_at,
+      contentUrl:data.status === "completed" ? `/api/video/${encodeURIComponent(data.id)}/content` : null,
+    });
+  } catch (error) {
+    res.status(502).json({error:error.message});
+  }
+});
+
+app.get("/api/video/:id/content", authRequired, async (req,res) => {
+  if (!env.OPENAI_API_KEY) return res.status(503).json({error:"OPENAI_API_KEY is not configured"});
+  const job = db.prepare("SELECT job_id FROM video_jobs WHERE job_id = ? AND user_id = ?").get(req.params.id,req.user.id);
+  if (!job) return res.status(404).json({error:"Video job not found"});
+  try {
+    const response = await fetch(`https://api.openai.com/v1/videos/${encodeURIComponent(job.job_id)}/content`,{
+      headers:{Authorization:`Bearer ${env.OPENAI_API_KEY}`},
+      signal:AbortSignal.timeout(120_000),
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.error?.message || `Could not download video (${response.status})`);
+    }
+    res.set("Content-Type",response.headers.get("content-type") || "video/mp4");
+    res.set("Cache-Control","private, no-store");
+    res.send(Buffer.from(await response.arrayBuffer()));
   } catch (error) {
     res.status(502).json({error:error.message});
   }
@@ -493,26 +590,38 @@ app.delete("/api/conversations/:id", authRequired, (req,res) => {
 app.post("/api/gifts/redeem", authRequired, (req,res) => {
   const code = String(req.body.code || "").trim().toUpperCase();
   if (!code) return res.status(400).json({error:"Gift code is required"});
-  const gift = db.prepare("SELECT * FROM gift_codes WHERE code = ? AND used_by IS NULL").get(code);
+  const gift = inTransaction(() => {
+    const available = db.prepare("SELECT * FROM gift_codes WHERE code = ? AND used_by IS NULL").get(code);
+    if (!available) return null;
+    const claimed = db.prepare(
+      "UPDATE gift_codes SET used_by = ?, used_at = CURRENT_TIMESTAMP WHERE id = ? AND used_by IS NULL"
+    ).run(req.user.id,available.id);
+    if (!claimed.changes) return null;
+    if (available.points) {
+      db.prepare("UPDATE users SET points = points + ? WHERE id = ?").run(available.points,req.user.id);
+    }
+    if (available.plan) {
+      db.prepare("UPDATE users SET plan = ? WHERE id = ?").run(available.plan,req.user.id);
+    }
+    audit(req.user.id,"gift.redeemed",available.id,{giftPlan:available.plan,giftPoints:available.points});
+    return available;
+  });
   if (!gift) return res.status(404).json({error:"Gift code is invalid or already used"});
-  db.prepare(
-    "UPDATE gift_codes SET used_by = ?, used_at = CURRENT_TIMESTAMP WHERE id = ?"
-  ).run(req.user.id,gift.id);
-  if (gift.points) {
-    db.prepare("UPDATE users SET points = points + ? WHERE id = ?").run(gift.points,req.user.id);
-  }
-  if (gift.plan) {
-    db.prepare("UPDATE users SET plan = ? WHERE id = ?").run(gift.plan,req.user.id);
-  }
-  audit(req.user.id,"gift.redeemed",gift.id,{code,giftPlan:gift.plan,giftPoints:gift.points});
   res.json({message:"Gift applied",points:gift.points || 0,plan:gift.plan || req.user.plan});
+});
+
+app.get("/api/topups", authRequired, (req,res) => {
+  const rows = db.prepare(
+    "SELECT id,amount,reference,status,created_at,reviewed_at FROM topup_requests WHERE user_id = ? ORDER BY created_at DESC"
+  ).all(req.user.id);
+  res.json(rows);
 });
 
 app.post("/api/topups", authRequired, (req,res) => {
   const amount = Number(req.body.amount);
   const reference = String(req.body.reference || "").trim().slice(0,200);
-  if (!Number.isInteger(amount) || amount < 1) {
-    return res.status(400).json({error:"Enter a valid top-up amount"});
+  if (!Number.isSafeInteger(amount) || amount < 1 || amount > 1_000_000_000) {
+    return res.status(400).json({error:"Enter a whole-number top-up amount between 1 and 1,000,000,000"});
   }
   const result = db.prepare(
     "INSERT INTO topup_requests(user_id,amount,reference) VALUES(?,?,?)"
@@ -530,16 +639,18 @@ app.get("/api/admin/users", authRequired, ownerRequired, (_req,res) => {
 
 app.post("/api/admin/users/:id/points", authRequired, ownerRequired, (req,res) => {
   const points = Number(req.body.points);
-  if (!Number.isFinite(points)) return res.status(400).json({error:"Points must be a number"});
-  const result = db.prepare("UPDATE users SET points = ? WHERE id = ?").run(Math.max(0,Math.floor(points)),req.params.id);
+  if (!Number.isSafeInteger(points) || points < 0 || points > 1_000_000_000) {
+    return res.status(400).json({error:"Points must be a whole number between 0 and 1,000,000,000"});
+  }
+  const result = db.prepare("UPDATE users SET points = ? WHERE id = ?").run(points,req.params.id);
   if (!result.changes) return res.status(404).json({error:"User not found"});
-  audit(req.user.id,"points.updated",Number(req.params.id),{points:Math.max(0,Math.floor(points))});
+  audit(req.user.id,"points.updated",Number(req.params.id),{points});
   res.json({message:"Points updated"});
 });
 
 app.post("/api/admin/users/:id/plan", authRequired, ownerRequired, (req,res) => {
   const plan = String(req.body.plan || "").trim();
-  if (!["free","pro","owner"].includes(plan)) return res.status(400).json({error:"Invalid plan"});
+  if (!["free","pro"].includes(plan)) return res.status(400).json({error:"Plan must be free or pro"});
   const result = db.prepare("UPDATE users SET plan = ? WHERE id = ?").run(plan,req.params.id);
   if (!result.changes) return res.status(404).json({error:"User not found"});
   audit(req.user.id,"plan.updated",Number(req.params.id),{plan});
@@ -551,13 +662,16 @@ app.post("/api/admin/gifts", authRequired, ownerRequired, (req,res) => {
   const points = Number(req.body.points || 0);
   const plan = req.body.plan ? String(req.body.plan) : null;
   if (!code || code.length > 64) return res.status(400).json({error:"A valid gift code is required"});
-  if (!Number.isInteger(points) || points < 0) return res.status(400).json({error:"Points must be a non-negative integer"});
-  if (plan && !["free","pro","owner"].includes(plan)) return res.status(400).json({error:"Invalid gift plan"});
+  if (!Number.isSafeInteger(points) || points < 0 || points > 1_000_000_000) {
+    return res.status(400).json({error:"Points must be a whole number between 0 and 1,000,000,000"});
+  }
+  if (plan && !["free","pro"].includes(plan)) return res.status(400).json({error:"Gift plan must be free or pro"});
+  if (points === 0 && !plan) return res.status(400).json({error:"A gift must include points or a plan"});
   try {
     const result = db.prepare(
       "INSERT INTO gift_codes(code,points,plan) VALUES(?,?,?)"
     ).run(code,points,plan);
-    audit(req.user.id,"gift.created",result.lastInsertRowid,{code,points,plan});
+    audit(req.user.id,"gift.created",result.lastInsertRowid,{points,plan});
     res.status(201).json({code,points,plan});
   } catch {
     res.status(409).json({error:"That gift code already exists"});
@@ -574,21 +688,35 @@ app.get("/api/admin/topups", authRequired, ownerRequired, (_req,res) => {
 });
 
 app.post("/api/admin/topups/:id/approve", authRequired, ownerRequired, (req,res) => {
-  const topup = db.prepare("SELECT * FROM topup_requests WHERE id = ?").get(req.params.id);
-  if (!topup) return res.status(404).json({error:"Top-up request not found"});
-  if (topup.status !== "pending") return res.status(409).json({error:"Top-up request was already reviewed"});
-  db.prepare("UPDATE topup_requests SET status='approved',reviewed_at=CURRENT_TIMESTAMP WHERE id=?").run(topup.id);
-  db.prepare("UPDATE users SET points = points + ? WHERE id = ?").run(topup.amount,topup.user_id);
-  audit(req.user.id,"topup.approved",topup.id,{amount:topup.amount,userId:topup.user_id});
+  const result = inTransaction(() => {
+    const topup = db.prepare("SELECT * FROM topup_requests WHERE id = ?").get(req.params.id);
+    if (!topup) return {status:"missing"};
+    const updated = db.prepare(
+      "UPDATE topup_requests SET status='approved',reviewed_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'"
+    ).run(topup.id);
+    if (!updated.changes) return {status:"reviewed"};
+    db.prepare("UPDATE users SET points = points + ? WHERE id = ?").run(topup.amount,topup.user_id);
+    audit(req.user.id,"topup.approved",topup.id,{amount:topup.amount,userId:topup.user_id});
+    return {status:"approved"};
+  });
+  if (result.status === "missing") return res.status(404).json({error:"Top-up request not found"});
+  if (result.status === "reviewed") return res.status(409).json({error:"Top-up request was already reviewed"});
   res.json({message:"Top-up approved"});
 });
 
 app.post("/api/admin/topups/:id/reject", authRequired, ownerRequired, (req,res) => {
-  const topup = db.prepare("SELECT * FROM topup_requests WHERE id = ?").get(req.params.id);
-  if (!topup) return res.status(404).json({error:"Top-up request not found"});
-  if (topup.status !== "pending") return res.status(409).json({error:"Top-up request was already reviewed"});
-  db.prepare("UPDATE topup_requests SET status='rejected',reviewed_at=CURRENT_TIMESTAMP WHERE id=?").run(topup.id);
-  audit(req.user.id,"topup.rejected",topup.id,{userId:topup.user_id});
+  const result = inTransaction(() => {
+    const topup = db.prepare("SELECT * FROM topup_requests WHERE id = ?").get(req.params.id);
+    if (!topup) return {status:"missing"};
+    const updated = db.prepare(
+      "UPDATE topup_requests SET status='rejected',reviewed_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'"
+    ).run(topup.id);
+    if (!updated.changes) return {status:"reviewed"};
+    audit(req.user.id,"topup.rejected",topup.id,{userId:topup.user_id});
+    return {status:"rejected"};
+  });
+  if (result.status === "missing") return res.status(404).json({error:"Top-up request not found"});
+  if (result.status === "reviewed") return res.status(409).json({error:"Top-up request was already reviewed"});
   res.json({message:"Top-up rejected"});
 });
 

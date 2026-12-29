@@ -32,9 +32,9 @@ Feature keys:
 Server:
 
 - `PORT` — API port, default `8787`
-- `JWT_SECRET` — required in production; use a long random secret
+- `JWT_SECRET` — required in production; use a random secret of at least 32 characters
 - `DATABASE_PATH` — SQLite database path
-- `APP_ORIGIN` — allowed web origin for CORS
+- `APP_ORIGIN` — comma-separated, exact allowed origins for CORS; required in production. Include the deployed web origin and any Capacitor WebView origins used by the app.
 - `VITE_API_URL` / `PUBLIC_API_URL` — public API URL used by web and Android clients
 - `OWNER_EMAIL` and `OWNER_PASSWORD` — initial private owner account
 
@@ -56,7 +56,7 @@ npm run build
 npm start
 ```
 
-Serve the API over HTTPS in production. Set `APP_ORIGIN` to the exact web origin and `VITE_API_URL` to the public HTTPS API URL before building.
+Serve the API over HTTPS in production. Set `JWT_SECRET` to a random value of at least 32 characters, `APP_ORIGIN` to the exact comma-separated web and Capacitor origins, and `VITE_API_URL` to the public HTTPS API URL before building.
 
 ## Android
 
@@ -87,6 +87,6 @@ Android requires the `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, and `INTERNET` per
 
 ## Owner configuration
 
-Set `OWNER_EMAIL` and `OWNER_PASSWORD` before the first server start. If the account already exists, the server promotes it to owner role on startup.
+Set `OWNER_EMAIL` and `OWNER_PASSWORD` before the first server start. The configured account is synchronized to the owner role and configured password on startup.
 
 The owner support Telegram handle from the product brief is `@V6v5V`.
