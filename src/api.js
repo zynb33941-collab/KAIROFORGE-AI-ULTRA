@@ -1,6 +1,6 @@
 // The one backend: same origin on the web, the Railway server inside the installed app.
 // The installed app is built with VITE_API_URL: the public address of the one server.
-const NATIVE_DEFAULT = "";
+const NATIVE_DEFAULT = "https://kairoforge-ai-ultra-production-690a1b2a.up.railway.app";
 export const isNative = Boolean(window.Capacitor?.isNativePlatform?.());
 export const apiBase = (import.meta.env.VITE_API_URL || (isNative ? NATIVE_DEFAULT : "")).replace(/\/$/, "");
 

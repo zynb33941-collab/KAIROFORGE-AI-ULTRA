@@ -76,7 +76,7 @@ The **Android APK** workflow runs for pushes and pull requests targeting `main`,
 
 For the installed app to reach your backend, add a repository Actions variable named `PUBLIC_API_URL` with the HTTPS base URL of your deployed API (for example, `https://api.example.com`). This is a URL, not a secret. The workflow passes it to the production web build as `VITE_API_URL`. API provider keys stay on the server and are not needed by this workflow.
 
-Android requires the `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, and `INTERNET` permissions. Without `VITE_API_URL` the installed app talks to `https://kairoforge-ai-ultra-titan-production.up.railway.app`; that server must run this version of the code.
+Android requires the `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, and `INTERNET` permissions. Without `VITE_API_URL` the installed app talks to `https://kairoforge-ai-ultra-production-690a1b2a.up.railway.app`.
 
 ### Release APK
 
