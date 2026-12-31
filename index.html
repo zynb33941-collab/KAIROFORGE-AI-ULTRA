@@ -3,11 +3,25 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#09070d" />
+    <meta name="theme-color" content="#050308" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <title>KAIROFORGE AI ULTRA</title>
+    <title>ZYVORA AI — زيفورا AI</title>
+    <style>
+      /* The welcome screen is inline so it shows before anything else loads. */
+      html { background:#050308; }
+      #splash { position:fixed; inset:0; z-index:50; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; background:radial-gradient(circle at 50% 42%, #2b0d50, #050308 62%); color:#eef0f7; font-family:"Segoe UI", Tahoma, "Noto Sans Arabic", system-ui, sans-serif; transition:opacity .45s; }
+      #splash img { width:132px; height:132px; filter:drop-shadow(0 0 28px rgba(177,76,255,.8)); }
+      #splash b { font-size:34px; letter-spacing:.14em; direction:ltr; background:linear-gradient(110deg,#fff,#aeb3c4 40%,#c77dff 70%,#eef0f7); -webkit-background-clip:text; background-clip:text; color:transparent; }
+      #splash span { font-size:13px; color:#b9b3c9; }
+      #splash.gone { opacity:0; pointer-events:none; }
+    </style>
   </head>
   <body>
+    <div id="splash">
+      <img src="/favicon.svg" alt="" />
+      <b>ZYVORA AI</b>
+      <span dir="ltr">Mustafa Developer — المطور مصطفى</span>
+    </div>
     <div id="app"></div>
     <script type="module" src="/src/app.js"></script>
   </body>

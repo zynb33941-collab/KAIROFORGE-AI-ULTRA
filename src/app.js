@@ -4,13 +4,20 @@ import {listen, playBlob, deviceSpeak, stopSpeaking} from "./voice.js";
 import {copyText, save, share} from "./platform.js";
 import {LANGUAGE_NAMES, STRINGS} from "./i18n.js";
 import {accountSection} from "./account.js";
+import {adminPanel} from "./admin.js";
 
-const defaults = {language:"auto", voice:"male", rate:1, readAloud:true, handsFree:true};
+const APP_VERSION = "3.0.0";
+const defaults = {language:"auto", voice:"male", rate:1, readAloud:true, handsFree:true, saveHistory:true};
 let prefs = defaults;
-try { prefs = {...defaults, ...JSON.parse(localStorage.getItem("kf-prefs") || "{}")}; } catch { /* corrupted preferences */ }
-let ui = localStorage.getItem("kf-language") === "en" ? "en" : "ar";
+try { prefs = {...defaults, ...JSON.parse(localStorage.getItem("zv-prefs") || "{}")}; } catch { /* corrupted preferences */ }
+let ui = localStorage.getItem("zv-language") === "en" ? "en" : "ar";
 
 let conversationId = null;
+let config = {features:{chat:true, voice:true, files:true, images:false}, plans:[]};
+let me = null;               // the signed-in account, from the server
+let imageMode = false;       // the next message describes a picture
+let voiceAnchor = "";        // the first words of a voice chat, so "auto" keeps one language
+let transcript = [];         // context for private mode, which the server does not store
 let attachment = null;
 let state = "idle";
 let turn = 0;               // bumping it makes every pending step of the old turn a no-op
@@ -37,6 +44,9 @@ const ICONS = {
   history:'<path d="M4 12a8 8 0 1 0 2.500-5.800L4 8.500M4 4v4.500h4.500M12 8v4.500l3 2"/>',
   settings:'<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
   close:'<path d="m6 6 12 12M18 6 6 18"/>',
+  image:'<rect x="3.500" y="4.500" width="17" height="15" rx="3"/><circle cx="9" cy="10" r="1.600"/><path d="m5 18 5-5 3.500 3.500 2.500-2.500 4 4"/>',
+  plus:'<path d="M12 5v14M5 12h14"/>',
+  owner:'<path d="M12 3 5 6v5c0 4.500 3 8 7 10 4-2 7-5.500 7-10V6Z"/><path d="m9 12 2 2 4-4"/>',
 };
 const icon = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 
@@ -53,19 +63,19 @@ function render() {
     <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
     <div class="shell">
       <header class="topbar">
-        <div class="brand"><img src="/favicon.svg" alt="" width="40" height="40">
-          <div><strong>KAIROFORGE <span>AI ULTRA</span></strong><small>${t("developer")}</small></div></div>
+        <div class="brand"><img src="/favicon.svg" alt="" width="42" height="42">
+          <div><strong>ZYVORA <span>AI</span></strong><small dir="ltr">${t("developer")}</small></div></div>
         <div class="top-actions"></div>
       </header>
-      <div class="statusline"><span class="dot" id="dot"></span><span id="connection"></span><span id="usage"></span></div>
+      <div class="statusline"><span class="dot" id="dot"></span><span id="connection"></span><button type="button" id="usage"></button></div>
+      <button type="button" class="update hidden" id="update"></button>
       <main class="messages" id="messages" aria-live="polite">
         <div class="welcome" id="welcome">
-          <div class="core" aria-hidden="true"><i></i><i></i><i></i></div>
-          <h1>KAIROFORGE <span>AI ULTRA</span></h1>
-          <p class="edition">TITAN EXCLUSIVE EDITION</p>
+          <div class="core" aria-hidden="true"><i></i><i></i><img src="/favicon.svg" alt=""></div>
+          <h1>ZYVORA <span>AI</span></h1>
           <p>${t("hello")}</p>
-          <p class="examples">${t("examples")}</p>
-          <p class="examples">${t("developer")}</p>
+          <div class="chips" id="chips"></div>
+          <p class="examples" dir="ltr">${t("developer")}</p>
         </div>
       </main>
       <footer class="dock">
@@ -73,21 +83,33 @@ function render() {
           <div class="state" id="state" role="status"></div></div>
         <div class="attachment hidden" id="attachment"></div>
         <div class="composer" id="composer">
-          <textarea id="prompt" rows="1" maxlength="20000" placeholder="${t("placeholder")}"></textarea>
+          <textarea id="prompt" rows="1" maxlength="20000" aria-label="${t("placeholder")}" placeholder="${t("placeholder")}"></textarea>
+          <div class="tools" id="tools"><span class="spacer"></span></div>
         </div>
         <input type="file" id="file" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.docx,.txt,.md,.csv,.json,.js,.ts,.jsx,.tsx,.py,.java,.kt,.c,.cpp,.cs,.php,.sql,.html,.css,.xml,.yaml,.yml,.log">
       </footer>
     </div>
     <dialog id="sheet"></dialog>`;
   $(".top-actions").append(
+    iconButton("owner", t("owner"), openOwner, "icon-button owner-only hidden"),
+    iconButton("plus", t("newChat"), newChat),
     iconButton("history", t("history"), openHistory),
     iconButton("settings", t("settings"), openSettings),
   );
-  $("#composer").prepend(iconButton("attach", t("attach"), () => $("#file").click()));
-  $("#composer").append(
-    iconButton("send", t("send"), submit, "icon-button send"),
-    iconButton("mic", t("mic"), micPressed, "mic"),
+  $("#tools").prepend(
+    iconButton("attach", t("attach"), () => $("#file").click(), "icon-button attach"),
+    iconButton("image", t("imageMode"), () => setImageMode(!imageMode), "icon-button image-toggle"),
   );
+  $("#tools").append(
+    iconButton("mic", t("mic"), micPressed, "mic"),
+    iconButton("send", t("send"), submit, "icon-button send"),
+  );
+  $("#chips").append(...t("suggestions").map(([label, text, image]) => el("button", {type:"button", textContent:label, onclick:() => {
+    setImageMode(Boolean(image));
+    $("#prompt").value = text;
+    $("#prompt").focus();
+  }})));
+  $("#usage").onclick = openSettings;
   $("#prompt").onkeydown = (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); submit(); }
   };
@@ -103,11 +125,39 @@ function render() {
     setAttachment(file);
   };
   setState(state);
+  setImageMode(imageMode);
+  applyConfig();
   checkConnection();
+}
+
+function setImageMode(on) {
+  imageMode = on;
+  if (on) setAttachment(null);
+  const button = $(".image-toggle");
+  button.classList.toggle("active", on);
+  button.ariaPressed = String(on);
+  $("#prompt").placeholder = t(on ? "imagePlaceholder" : "placeholder");
+}
+
+/** Shows only what the server can actually do and what this account may see. */
+function applyConfig() {
+  const owner = me?.role === "owner";
+  const allowed = (name) => owner || config.features[name];
+  $(".mic").classList.toggle("hidden", !allowed("voice"));
+  $(".attach").classList.toggle("hidden", !allowed("files"));
+  // Picture generation needs a connected provider, for the owner too.
+  $(".image-toggle").classList.toggle("hidden", !config.features.images);
+  $(".owner-only").classList.toggle("hidden", !owner);
+  const newer = config.latestVersion && config.latestVersion.localeCompare(APP_VERSION, undefined, {numeric:true}) > 0;
+  const update = $("#update");
+  update.classList.toggle("hidden", !(newer && config.downloadUrl));
+  update.textContent = `${t("update")} ${config.latestVersion || ""}`;
+  update.onclick = () => window.open(config.downloadUrl, "_blank", "noopener");
 }
 
 function setAttachment(file) {
   attachment = file;
+  if (file && imageMode) setImageMode(false);
   const box = $("#attachment");
   box.classList.toggle("hidden", !file);
   box.replaceChildren();
@@ -131,6 +181,7 @@ async function checkConnection() {
   try {
     const health = await api("/api/health", {timeout:8000});
     if (!health.geminiConfigured && !health.openAiConfigured) key = "noKey";
+    config = await api("/api/config", {timeout:8000});
   } catch {
     key = navigator.onLine ? "serverDown" : "offline";
   }
@@ -141,15 +192,19 @@ async function checkConnection() {
 }
 
 async function refreshUsage() {
-  if (!session.token) { $("#usage").textContent = ""; return; }
-  try {
-    const usage = await api("/api/usage", {timeout:8000});
-    $("#usage").textContent = usage.plan === "free"
-      ? `· ${usage.remainingToday}/${usage.limit} ${t("left")}`
-      : `· ${usage.plan} · ${usage.points} ${t("points")}`;
-  } catch (error) {
-    if (error.status === 401) { session.set(""); $("#usage").textContent = ""; }
+  if (!session.token) me = null;
+  else {
+    try {
+      me = await api("/api/me", {timeout:8000});
+      const usage = await api("/api/usage", {timeout:8000});
+      $("#usage").textContent = usage.limit === null ? `· ${usage.planName}`
+        : `· ${usage.planName} · ${usage.remainingToday}/${usage.limit} ${t("left")} · ${usage.points} ${t("points")}`;
+    } catch (error) {
+      if (error.status === 401 || error.status === 403) { session.set(""); me = null; }
+    }
   }
+  if (!me) $("#usage").textContent = "";
+  applyConfig();
 }
 
 export function explain(error) {
@@ -157,7 +212,10 @@ export function explain(error) {
   const message = error.message || "";
   if (e[error.code]) return e[error.code];
   if (/no quota/i.test(message)) return e.quota;
-  if (/daily limit/i.test(message)) return e.daily;
+  if (/daily limit|not enough credits/i.test(message)) return e.daily;
+  if (/switched off/i.test(message)) return e.switchedOff;
+  if (/disabled/i.test(message)) return e.disabled;
+  if (/registration is closed/i.test(message)) return e.closed;
   if (/per day/i.test(message)) return e.providerDaily;
   if (/high demand|rate limit|too many|quota/i.test(message)) return e.busy;
   if (/timed out/i.test(message)) return e.timeout;
@@ -205,8 +263,8 @@ function toast(message, bad) {
 function itemsFor(result) {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   if (result.file) return {name:result.file.name, text:result.file.content};
-  if (result.imageUrl) return {name:`kairoforge-${stamp}.${/^data:image\/jpe?g/.test(result.imageUrl) ? "jpg" : "png"}`, url:result.imageUrl};
-  return {name:`kairoforge-${stamp}.txt`, text:result.text};
+  if (result.imageUrl) return {name:`zyvora-${stamp}.${/^data:image\/jpe?g/.test(result.imageUrl) ? "jpg" : "png"}`, url:result.imageUrl};
+  return {name:`zyvora-${stamp}.txt`, text:result.text};
 }
 
 const actionButton = (label, onclick) => el("button", {type:"button", textContent:t(label), onclick});
@@ -286,6 +344,7 @@ async function startListening() {
       addMessage("user", {text});
       return endVoice();
     }
+    voiceAnchor ||= text;
     await runTurn(text, true);
   } catch (error) {
     current?.cancel();
@@ -301,6 +360,7 @@ function submit() {
   const text = input.value.trim();
   if ((!text && !attachment) || state === "thinking" || state === "transcribing") return;
   if (!session.token) return openSettings();
+  if (imageMode && !text) return input.focus();
   endVoice();
   input.value = "";
   input.style.height = "auto";
@@ -311,6 +371,8 @@ async function runTurn(text, spoken) {
   const mine = ++turn;
   const file = attachment;
   if (file) setAttachment(null);
+  const drawing = imageMode && !spoken && !file;
+  if (imageMode) setImageMode(false);
   const prompt = text || t("analyze");
   addMessage("user", {text:file ? `${prompt}\n📎 ${file.name}` : prompt});
   setState("thinking");
@@ -318,16 +380,23 @@ async function runTurn(text, spoken) {
   try {
     let result;
     const context = {language:prefs.language, conversationId:conversationId || ""};
+    if (spoken) context.voiceAnchor = voiceAnchor;
+    if (!prefs.saveHistory) Object.assign(context, {private:true, context:transcript.slice(-10)});
     if (file) {
       const form = new FormData();
-      Object.entries({...context, prompt}).forEach(([key, value]) => form.append(key, value));
+      Object.entries({...context, prompt}).forEach(([key, value]) => form.append(key, Array.isArray(value) ? JSON.stringify(value) : value));
       form.append("file", file);
       result = await api("/api/analyze", {form, signal:controller.signal});
+    } else if (drawing) {
+      const picture = await api("/api/image", {json:{...context, prompt}, signal:controller.signal});
+      result = {...picture, text:t("yourPicture"), imagePrompt:prompt};
     } else {
       result = await api("/api/chat", {json:{...context, prompt}, signal:controller.signal});
     }
     if (mine !== turn) return;
     conversationId = result.conversationId || conversationId;
+    transcript.push({role:"user", content:prompt}, {role:"assistant", content:result.text});
+    transcript = transcript.slice(-10);
     const previous = lastResult;
     addMessage("assistant", result);
     refreshUsage();
@@ -344,6 +413,7 @@ async function runTurn(text, spoken) {
     voiceSession = false;
     setState("idle");
     if (file) setAttachment(file);
+    if (drawing) { setImageMode(true); $("#prompt").value = text; }
     notice(`${t("failed")}: ${explain(error)}`, true);
     if (error.status === 401) { session.set(""); openSettings(); }
     checkConnection();
@@ -378,7 +448,7 @@ async function speakReply(reply, mine) {
 
 function savePrefs(change) {
   prefs = {...prefs, ...change};
-  localStorage.setItem("kf-prefs", JSON.stringify(prefs));
+  localStorage.setItem("zv-prefs", JSON.stringify(prefs));
 }
 
 function applyPreferences({language, voice, speed}) {
@@ -418,7 +488,10 @@ function newChat() {
   endVoice();
   conversationId = null;
   lastResult = null;
+  voiceAnchor = "";
+  transcript = [];
   setAttachment(null);
+  setImageMode(false);
   [...document.querySelectorAll(".message")].forEach((node) => node.remove());
   $("#welcome").classList.remove("hidden");
 }
@@ -448,6 +521,7 @@ async function loadConversation(id) {
       addMessage(message.role === "user" ? "user" : "assistant", result);
       if (message.role === "assistant") lastResult = result;
     }
+    transcript = messages.slice(-10).map(({role, content}) => ({role, content:content.replace(/!\[[^\]]*\]\([^)]*\)/g, "").slice(0, 4000)}));
     $("#sheet").close();
   } catch (error) {
     toast(explain(error), true);
@@ -469,6 +543,10 @@ async function openHistory() {
       return item;
     }));
     if (!rows.length) list.append(el("p", {textContent:t("noHistory")}));
+    else list.append(el("button", {type:"button", textContent:t("clearHistory"), onclick:async () => {
+      if (!window.confirm(t("confirmClear"))) return;
+      try { await api("/api/conversations", {method:"DELETE"}); newChat(); openHistory(); } catch (error) { toast(explain(error), true); }
+    }}));
   } catch (error) {
     list.replaceChildren(el("p", {textContent:explain(error)}));
   }
@@ -498,9 +576,10 @@ function openSettings() {
     field(t("speed"), speed),
     toggle(t("readAloud"), "readAloud"),
     toggle(t("handsFree"), "handsFree"),
+    toggle(t("saveHistory"), "saveHistory"),
     field(t("ui"), select([["ar", "العربية"], ["en", "English"]], ui, (value) => {
       ui = value;
-      localStorage.setItem("kf-language", ui);
+      localStorage.setItem("zv-language", ui);
       endVoice();
       const kept = [...document.querySelectorAll(".message")];
       render();
@@ -516,6 +595,12 @@ function openSettings() {
   openSheet(t("settings"), ...(session.token ? [voiceControls, account] : [account, voiceControls]), about);
 }
 
+function openOwner() {
+  if (me?.role !== "owner") return;
+  endVoice();
+  openSheet(t("owner"), adminPanel({t, explain}));
+}
+
 // Releasing the microphone when the app goes to the background keeps sessions from piling up.
 document.addEventListener("visibilitychange", () => { if (document.hidden && state !== "idle" && state !== "thinking") endVoice(); });
 window.addEventListener("online", checkConnection);
@@ -523,3 +608,4 @@ window.addEventListener("offline", checkConnection);
 setInterval(() => { if (!document.hidden) checkConnection(); }, 60_000);
 
 render();
+setTimeout(() => { const splash = $("#splash"); splash?.classList.add("gone"); setTimeout(() => splash?.remove(), 500); }, 1400);

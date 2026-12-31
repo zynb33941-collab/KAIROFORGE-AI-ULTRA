@@ -1,14 +1,15 @@
 // The one backend: same origin on the web, the Railway server inside the installed app.
-const NATIVE_DEFAULT = "https://kairoforge-ai-ultra-titan-production.up.railway.app";
+// The installed app is built with VITE_API_URL: the public address of the one server.
+const NATIVE_DEFAULT = "";
 export const isNative = Boolean(window.Capacitor?.isNativePlatform?.());
 export const apiBase = (import.meta.env.VITE_API_URL || (isNative ? NATIVE_DEFAULT : "")).replace(/\/$/, "");
 
 export const session = {
-  token:localStorage.getItem("kf-token") || "",
+  token:localStorage.getItem("zv-token") || "",
   set(token) {
     this.token = token;
-    if (token) localStorage.setItem("kf-token", token);
-    else localStorage.removeItem("kf-token");
+    if (token) localStorage.setItem("zv-token", token);
+    else localStorage.removeItem("zv-token");
   },
 };
 

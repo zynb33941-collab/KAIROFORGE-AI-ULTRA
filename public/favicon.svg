@@ -1,11 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
   <defs>
-    <linearGradient id="a" x1="0" x2="1" y1="0" y2="1">
-      <stop stop-color="#9d4edd"/>
-      <stop offset="1" stop-color="#240046"/>
+    <linearGradient id="silver" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#ffffff"/><stop offset=".35" stop-color="#c3c7d4"/><stop offset=".55" stop-color="#7d8296"/><stop offset=".75" stop-color="#eef0f7"/><stop offset="1" stop-color="#9aa0b4"/>
     </linearGradient>
+    <linearGradient id="neon" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#e7b8ff"/><stop offset=".5" stop-color="#b14cff"/><stop offset="1" stop-color="#6a11cb"/>
+    </linearGradient>
+    <radialGradient id="bg" cx=".5" cy=".45" r=".65">
+      <stop stop-color="#32105c"/><stop offset=".6" stop-color="#12061f"/><stop offset="1" stop-color="#050308"/>
+    </radialGradient>
   </defs>
-  <rect width="64" height="64" rx="18" fill="#09070d"/>
-  <rect x="3" y="3" width="58" height="58" rx="16" fill="url(#a)" stroke="#c77dff"/>
-  <path d="m32 13-18 39h9l3.5-8h11l3.5 8h9L32 13Zm0 17 3.2 7h-6.4l3.2-7Z" fill="#fff"/>
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <rect x="7" y="7" width="242" height="242" rx="52" fill="none" stroke="url(#silver)" stroke-width="5"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- left hemisphere: the folds of a brain -->
+    <path stroke="url(#silver)" stroke-width="9" d="M122 58c-10-14-36-13-43 5-19-2-33 16-27 33-16 8-19 33-4 44-6 18 8 36 27 34 3 21 33 30 47 14V58"/>
+    <path stroke="url(#silver)" stroke-width="6" d="M79 63c0 11 6 18 16 19M52 96c10-3 21 1 25 10M48 140c9 6 21 5 28-4M75 174c-1-12 7-22 19-22M122 112c-13-4-25 4-25 16"/>
+    <!-- right hemisphere: circuitry -->
+    <path stroke="url(#neon)" stroke-width="9" d="M134 58c10-14 36-13 43 5 19-2 33 16 27 33 16 8 19 33 4 44 6 18-8 36-27 34-3 21-33 30-47 14V58"/>
+    <path stroke="url(#neon)" stroke-width="6" d="M134 92h22l14-14h10M134 128h34l12-10h8M134 162h18l16 16h6M156 128v20l14 8h14"/>
+  </g>
+  <g fill="#f1d9ff" stroke="#b14cff" stroke-width="4">
+    <circle cx="183" cy="78" r="7"/><circle cx="192" cy="118" r="7"/><circle cx="178" cy="179" r="7"/><circle cx="188" cy="156" r="7"/>
+  </g>
 </svg>

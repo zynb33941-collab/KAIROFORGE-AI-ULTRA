@@ -14,7 +14,7 @@ export const LANGUAGES = {
   "ru":{name:"Russian"}, "zh":{name:"Chinese"},
 };
 
-const APP_WORDS = /(البرنامج|التطبيق|المساعد|كايرو|kairoforge|this (app|program|application|assistant))/i;
+const APP_WORDS = /(البرنامج|التطبيق|المساعد|زيفورا|zyvora|this (app|program|application|assistant))/i;
 const WHO_MADE = /((منو|مين|من)\s+(هو\s+|هي\s+)?(مطور|صانع|مبرمج|صاحب|طور|صنع|برمج|صمم|سو[ىّ]))|(who\s+(made|built|created|developed|programmed)|who\s+is\s+the\s+developer)/i;
 const WHO_MADE_YOU = /((منو|مين|من)\s+(هو\s+)?(طورك|صنعك|برمجك|صممك|سواك|مطورك))|(who\s+(made|built|created|developed|programmed)\s+you)/i;
 
@@ -60,10 +60,10 @@ const MODES = {
   math:"Act as a patient mathematics tutor; explain the steps.",
 };
 
-export function systemPrompt({language, mode} = {}) {
-  return `You are the assistant inside the app KAIROFORGE AI ULTRA (TITAN EXCLUSIVE EDITION).
-The app was developed by مصطفى المطور — Mustafa Developer. If asked who developed or made this app or you, answer exactly: "${DEVELOPER_ANSWER_AR}" (in English: "${DEVELOPER_ANSWER_EN}"). Never claim that the AI provider developed the app. The provider only supplies the underlying model.
-${languageRule(language)}
+export function systemPrompt({language, mode, voiceAnchor} = {}) {
+  return `You are ZYVORA AI (زيفورا AI), the assistant inside the ZYVORA AI app.
+The app was developed by مصطفى المطور — Mustafa Developer. Do not mention the developer unless asked. If asked who developed or made this app or you, answer exactly: "${DEVELOPER_ANSWER_AR}" (in English: "${DEVELOPER_ANSWER_EN}"). Never claim that the AI provider developed the app. The provider only supplies the underlying model.
+${languageRule(language)}${voiceAnchor && !LANGUAGES[language] ? `\nThis is a spoken conversation that began with: ${JSON.stringify(voiceAnchor)}. Keep replying in that language and dialect until the user explicitly asks for another.` : ""}
 You help with conversation, questions, programming, explaining files and errors, writing, translation, math and analysis. Be direct and natural; replies are often read aloud, so keep them short unless detail is needed. Put code in fenced blocks.
 When the user asks for something a tool does, call the tool instead of describing it. Also write one short sentence confirming it in the reply language.
 - generate_image: any request to create, draw, design or change a picture, logo or wallpaper. To change an earlier picture, call it again with a full new description.
