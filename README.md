@@ -1,6 +1,8 @@
 # KAIROFORGE AI ULTRA
 
-A full-stack Arabic/English AI assistant with chat, file analysis, image/video generation, real-time voice, account plans, usage limits, gift codes, top-up requests, and an owner administration API.
+**TITAN EXCLUSIVE EDITION** — تطوير مصطفى المطور — Mustafa Developer.
+
+One screen, Arabic-first (RTL) AI assistant: chat, turn-based voice conversation (microphone → text → reply → spoken reply), language and voice commands, file/PDF/image/Word analysis, image generation, file creation, copy/save/share, plus accounts, usage limits, gifts, top-ups and the owner panel. Video is switched off in this edition (`ENABLE_VIDEO=true` restores the server routes). See `TEST_REPORT.md` for what was tested.
 
 ## Technology
 
@@ -20,14 +22,13 @@ Required for core chat:
 - `GEMINI_API_KEY` — Google Gemini API key
 - or `OPENAI_API_KEY` — OpenAI fallback/chat key
 
-Feature keys:
+With `GEMINI_API_KEY` alone, chat, files, speech recognition and spoken replies work. Image generation needs billing enabled on that key (the free tier has no image quota), or an `OPENAI_API_KEY`. The free tier allows only about 10 spoken replies per day per voice model (three models are tried in turn), so enable billing for real use.
 
-- `OPENAI_API_KEY` — image generation, video generation, and real-time voice
-- `GEMINI_API_KEY` — image/PDF/file multimodal analysis
-- `GEMINI_MODEL` — defaults to `gemini-2.5-flash`
-- `OPENAI_IMAGE_MODEL` — defaults to `gpt-image-1`
-- `OPENAI_VIDEO_MODEL` — defaults to `sora-2`
-- `OPENAI_REALTIME_MODEL` — defaults to `gpt-4o-mini-realtime-preview`
+- `GEMINI_MODEL` — default `gemini-3.8-flash`, with automatic fallback
+- `GEMINI_STT_MODEL` — default `gemini-transcribe-1`
+- `GEMINI_TTS_MODEL` — default `gemini-3.8-flash-tts`
+- `GEMINI_IMAGE_MODEL` — default `gemini-nano-banana-2.1`
+- `OPENAI_API_KEY`, `OPENAI_TEXT_MODEL`, `OPENAI_STT_MODEL`, `OPENAI_TTS_MODEL`, `OPENAI_IMAGE_MODEL` — used only when there is no Gemini key (and as the image fallback)
 
 Server:
 
@@ -75,7 +76,18 @@ The **Android APK** workflow runs for pushes and pull requests targeting `main`,
 
 For the installed app to reach your backend, add a repository Actions variable named `PUBLIC_API_URL` with the HTTPS base URL of your deployed API (for example, `https://api.example.com`). This is a URL, not a secret. The workflow passes it to the production web build as `VITE_API_URL`. API provider keys stay on the server and are not needed by this workflow.
 
-Android requires the `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, and `INTERNET` permissions. WebRTC requires HTTPS or a trusted local HTTP development environment and microphone permission approval.
+Android requires the `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, and `INTERNET` permissions. Without `VITE_API_URL` the installed app talks to `https://kairoforge-ai-ultra-titan-production.up.railway.app`; that server must run this version of the code.
+
+### Release APK
+
+A release build must be signed with the app's existing key (none is stored in this repository):
+
+```bash
+export KEYSTORE_FILE=/path/to/key.jks KEYSTORE_PASSWORD=... KEY_ALIAS=... KEY_PASSWORD=...
+npm run android:sync && cd android && ./gradlew assembleRelease
+```
+
+The server keeps its data in SQLite: attach a volume at the directory of `DATABASE_PATH`, or accounts and history are lost on every redeploy.
 
 ## API behavior
 
