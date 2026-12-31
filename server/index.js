@@ -113,14 +113,17 @@ async function seedOwner() {
   if (!env.OWNER_EMAIL || !env.OWNER_PASSWORD) return;
   const email = env.OWNER_EMAIL.trim().toLowerCase();
   const passwordHash = await bcrypt.hash(env.OWNER_PASSWORD, 12);
+  const name = env.OWNER_NAME?.trim() || "مصطفى المطور";
+  // There is one owner: an account left over from an earlier OWNER_EMAIL loses the role.
+  db.prepare("UPDATE users SET role = 'user', plan = 'free' WHERE role = 'owner' AND email != ?").run(email);
   const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
   if (existing) {
-    db.prepare("UPDATE users SET password_hash = ?, role = 'owner', plan = 'owner' WHERE id = ?").run(passwordHash,existing.id);
+    db.prepare("UPDATE users SET name = ?, password_hash = ?, role = 'owner', plan = 'owner' WHERE id = ?").run(name,passwordHash,existing.id);
     return;
   }
   db.prepare(
     "INSERT INTO users(name,email,password_hash,role,plan) VALUES(?,?,?,?,?)"
-  ).run("Owner", email, passwordHash, "owner", "owner");
+  ).run(name, email, passwordHash, "owner", "owner");
 }
 
 const app = express();

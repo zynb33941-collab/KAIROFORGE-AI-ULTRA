@@ -73,6 +73,7 @@ test("API auth, authorization, AI routes, account persistence and admin actions"
   });
   assert.equal(ownerLogin.response.status,200);
   const ownerToken = ownerLogin.data.token;
+  assert.equal(ownerLogin.data.user.name,"مصطفى المطور");
 
   const registered = await jsonRequest(port,"/api/auth/register",{
     method:"POST",body:{name:"Test User",email:"test@example.com",password:"Password123!"},
