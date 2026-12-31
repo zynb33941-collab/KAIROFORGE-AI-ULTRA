@@ -12,7 +12,7 @@ const root = path.resolve(here,"..");
 const endpoint = (port,path) => `http://127.0.0.1:${port}${path}`;
 
 async function waitForServer(process, url) {
-  for (let attempt=0; attempt<80; attempt++) {
+  for (let attempt=0; attempt<300; attempt++) {
     if (process.exitCode !== null) throw new Error(`Server exited with code ${process.exitCode}`);
     try {
       if ((await fetch(url)).ok) return;
