@@ -38,7 +38,7 @@ async function jsonRequest(port,path,{method="GET",token,body,form}={}) {
 
 test("API auth, authorization, AI routes, account persistence and admin actions", async (t) => {
   const port = 18787;
-  const databasePath = path.join(os.tmpdir(),`kairoforge-test-${process.pid}-${Date.now()}.sqlite`);
+  const databasePath = path.join(os.tmpdir(),`zyvora-test-${process.pid}-${Date.now()}.sqlite`);
   const server = spawn(process.execPath,[path.join(root,"server/index.js")],{
     cwd:root,
     env:{
@@ -67,13 +67,15 @@ test("API auth, authorization, AI routes, account persistence and admin actions"
 
   const health = await fetch(endpoint(port,"/api/health")).then((response) => response.json());
   assert.deepEqual(health,{status:"ok",database:"ok",geminiConfigured:true,openAiConfigured:true,imageConfigured:true});
+  const config = (await jsonRequest(port,"/api/config")).data;
+  assert.deepEqual(config.plans.map((plan) => plan.id),["free","pro"]);
 
   const ownerLogin = await jsonRequest(port,"/api/auth/login",{
     method:"POST",body:{email:"owner@example.com",password:"OwnerPassword123!"},
   });
   assert.equal(ownerLogin.response.status,200);
   const ownerToken = ownerLogin.data.token;
-  assert.equal(ownerLogin.data.user.name,"مصطفى المطور");
+  assert.equal(ownerLogin.data.user.name,"Mustafa Developer");
 
   const registered = await jsonRequest(port,"/api/auth/register",{
     method:"POST",body:{name:"Test User",email:"test@example.com",password:"Password123!"},
@@ -176,7 +178,7 @@ test("API auth, authorization, AI routes, account persistence and admin actions"
   })).response.status,404);
   usage = await jsonRequest(port,"/api/usage",{token:userToken});
   assert.equal(usage.data.plan,"pro");
-  assert.equal(usage.data.points,75);
+  assert.equal(usage.data.points,575); // 50 top-up + 25 gift + 500 with the pro plan
 
   const quotaUser = await jsonRequest(port,"/api/auth/register",{
     method:"POST",body:{name:"Quota User",email:"quota@example.com",password:"Password123!"},
@@ -193,6 +195,37 @@ test("API auth, authorization, AI routes, account persistence and admin actions"
   assert.equal((await jsonRequest(port,"/api/usage",{token:quotaUser.data.token})).data.remainingToday,0);
 
   assert.equal((await jsonRequest(port,"/api/admin/audit",{token:ownerToken})).response.status,200);
+
+  // Owner controls: plans, credits, feature switches, disabling accounts
+  const admin = (path,body,token=ownerToken) => jsonRequest(port,path,{method:"POST",token,body});
+  assert.equal((await admin("/api/admin/settings",{features:{chat:false}},userToken)).response.status,403);
+  assert.equal((await admin("/api/admin/plans",{id:"owner"})).response.status,400);
+  assert.equal((await admin("/api/admin/plans",{id:"free",daily_limit:5})).data.daily_limit,5);
+  const credit = await jsonRequest(port,"/api/auth/register",{method:"POST",body:{name:"Credit User",email:"credit@example.com",password:"Password123!"}});
+  const creditId = credit.data.user.id;
+  const creditChat = () => jsonRequest(port,"/api/chat",{method:"POST",token:credit.data.token,body:{prompt:"hi"}});
+  for (let index=0; index<5; index++) assert.equal((await creditChat()).response.status,200);
+  assert.equal((await creditChat()).response.status,429);
+  await admin(`/api/admin/users/${creditId}/points`,{points:1});
+  assert.equal((await creditChat()).response.status,200,"a credit buys one more request");
+  assert.equal((await creditChat()).response.status,429);
+  await admin("/api/admin/settings",{features:{chat:false}});
+  assert.equal((await creditChat()).response.status,403);
+  await admin("/api/admin/settings",{features:{chat:true}});
+  await admin(`/api/admin/users/${creditId}/disabled`,{disabled:true});
+  assert.equal((await creditChat()).response.status,403);
+  const overview = (await jsonRequest(port,"/api/admin/overview",{token:ownerToken})).data;
+  assert.equal(overview.stats.users,4);
+
+  // Private mode stores nothing; changing the password ends old sessions
+  const before = (await jsonRequest(port,"/api/conversations",{token:userToken})).data.length;
+  const hidden = await jsonRequest(port,"/api/chat",{method:"POST",token:userToken,body:{prompt:"secret",private:true}});
+  assert.equal(hidden.data.conversationId,null);
+  assert.equal((await jsonRequest(port,"/api/conversations",{token:userToken})).data.length,before);
+  const changed = await admin("/api/me/password",{current:"Password123!",password:"NewPassword456!"},userToken);
+  assert.equal(changed.response.status,200);
+  assert.equal((await jsonRequest(port,"/api/me",{token:userToken})).response.status,401);
+  assert.equal((await jsonRequest(port,"/api/me",{token:changed.data.token})).response.status,200);
 
   // Assistant actions
   const ask = (prompt) => jsonRequest(port,"/api/chat",{method:"POST",token:ownerToken,body:{prompt}});
@@ -228,15 +261,14 @@ test("language commands and developer identity", () => {
   assert.equal(developerAnswer("who made the first computer?","en"),null);
 });
 
-test("production server refuses unsafe security defaults", async () => {
+test("production server refuses a weak JWT_SECRET", async () => {
   const result = spawn(process.execPath,[path.join(root,"server/index.js")],{
     cwd:root,
     env:{
       ...process.env,
       NODE_ENV:"production",
-      JWT_SECRET:"",
-      APP_ORIGIN:"",
-      DATABASE_PATH:path.join(os.tmpdir(),`kairoforge-prod-test-${process.pid}.sqlite`),
+      JWT_SECRET:"short",
+      DATABASE_PATH:path.join(os.tmpdir(),`zyvora-prod-test-${process.pid}.sqlite`),
     },
     stdio:["ignore","ignore","pipe"],
   });

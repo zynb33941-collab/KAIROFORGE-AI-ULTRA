@@ -1,4 +1,4 @@
-package com.kairoforge.ai.ultra;
+package com.zyvora.ai;
 
 import com.getcapacitor.BridgeActivity;
 

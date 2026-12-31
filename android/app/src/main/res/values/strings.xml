@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">KAIROFORGE AI ULTRA</string>
-    <string name="title_activity_main">KAIROFORGE AI ULTRA</string>
-    <string name="package_name">com.kairoforge.ai.ultra</string>
-    <string name="custom_url_scheme">com.kairoforge.ai.ultra</string>
+    <string name="app_name">ZYVORA AI</string>
+    <string name="title_activity_main">ZYVORA AI</string>
+    <string name="package_name">com.zyvora.ai</string>
+    <string name="custom_url_scheme">com.zyvora.ai</string>
 </resources>

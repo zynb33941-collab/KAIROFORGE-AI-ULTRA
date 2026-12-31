@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import mammoth from "mammoth";
 import {generateReply, generateImage, imageConfigured, transcribe, speak, ProviderError} from "./providers.js";
+import {createBilling} from "./billing.js";
 import {LANGUAGES, TOOLS, systemPrompt, developerAnswer, languageCommand, confirmation} from "./assistant.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -19,22 +20,31 @@ const root = path.resolve(__dirname, "..");
 const env = process.env;
 const port = Number(env.PORT || 8787);
 const isProduction = env.NODE_ENV === "production";
-if (isProduction && (!env.JWT_SECRET || env.JWT_SECRET.length < 32)) {
-  throw new Error("Production requires a JWT_SECRET of at least 32 characters");
-}
-if (isProduction && !env.APP_ORIGIN) {
-  throw new Error("Production requires APP_ORIGIN to restrict cross-origin API access");
-}
-const jwtSecret = env.JWT_SECRET || randomBytes(32).toString("base64url");
 // The installed Android/iOS app always calls from these WebView origins.
 const allowedOrigins = [
   "https://localhost","capacitor://localhost",
   ...(env.APP_ORIGIN
     ? env.APP_ORIGIN.split(",").map((origin) => origin.trim()).filter(Boolean)
-    : ["http://localhost:5173","http://127.0.0.1:5173"]),
+    : isProduction ? [] : ["http://localhost:5173","http://127.0.0.1:5173"]),
 ];
-const databasePath = path.resolve(root, env.DATABASE_PATH || "./data/kairoforge.sqlite");
+// On Railway a mounted volume keeps the data across deploys.
+const databasePath = path.resolve(root, env.DATABASE_PATH || path.join(env.RAILWAY_VOLUME_MOUNT_PATH || "./data", "zyvora.sqlite"));
 fs.mkdirSync(path.dirname(databasePath), {recursive:true});
+// A configured JWT_SECRET must be strong; without one a random secret is kept beside the database.
+function loadSecret() {
+  if (env.JWT_SECRET) {
+    if (isProduction && env.JWT_SECRET.length < 32) throw new Error("JWT_SECRET must be at least 32 characters");
+    return env.JWT_SECRET;
+  }
+  const file = path.join(path.dirname(databasePath), ".jwt-secret");
+  try {
+    fs.writeFileSync(file, randomBytes(48).toString("base64url"), {flag:"wx", mode:0o600});
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  return fs.readFileSync(file, "utf8").trim();
+}
+const jwtSecret = loadSecret();
 const db = new DatabaseSync(databasePath);
 
 db.exec(`
@@ -109,11 +119,20 @@ db.exec(`
   );
 `);
 
+// Columns added after the first release.
+const userColumns = new Set(db.prepare("PRAGMA table_info(users)").all().map((column) => column.name));
+for (const [name, type] of [["disabled","INTEGER NOT NULL DEFAULT 0"],["plan_expires_at","TEXT"],["token_version","INTEGER NOT NULL DEFAULT 0"]]) {
+  if (!userColumns.has(name)) db.exec(`ALTER TABLE users ADD COLUMN ${name} ${type}`);
+}
+const billing = createBilling(db);
+const PUBLIC_USER = "id,name,email,role,plan,points,plan_expires_at,disabled,token_version";
+const publicUser = ({id,name,email,role,plan,points}) => ({id,name,email,role,plan,points});
+
 async function seedOwner() {
   if (!env.OWNER_EMAIL || !env.OWNER_PASSWORD) return;
   const email = env.OWNER_EMAIL.trim().toLowerCase();
   const passwordHash = await bcrypt.hash(env.OWNER_PASSWORD, 12);
-  const name = env.OWNER_NAME?.trim() || "مصطفى المطور";
+  const name = env.OWNER_NAME?.trim() || "Mustafa Developer";
   // There is one owner: an account left over from an earlier OWNER_EMAIL loses the role.
   db.prepare("UPDATE users SET role = 'user', plan = 'free' WHERE role = 'owner' AND email != ?").run(email);
   const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
@@ -158,7 +177,7 @@ const upload = multer({
 });
 
 function userToken(user) {
-  return jwt.sign({sub:user.id, role:user.role}, jwtSecret, {expiresIn:"30d"});
+  return jwt.sign({sub:String(user.id), v:user.token_version}, jwtSecret, {expiresIn:"30d"});
 }
 
 function authRequired(req, res, next) {
@@ -167,8 +186,14 @@ function authRequired(req, res, next) {
   if (!token) return res.status(401).json({error:"Authentication required"});
   try {
     const payload = jwt.verify(token, jwtSecret);
-    const user = db.prepare("SELECT id,name,email,role,plan,points FROM users WHERE id = ?").get(payload.sub);
+    const user = db.prepare(`SELECT ${PUBLIC_USER} FROM users WHERE id = ?`).get(payload.sub);
     if (!user) return res.status(401).json({error:"Account no longer exists"});
+    if (user.token_version !== payload.v) return res.status(401).json({error:"Session expired or invalid"});
+    if (user.disabled) return res.status(403).json({error:"This account is disabled"});
+    if (user.plan_expires_at && user.plan_expires_at < new Date().toISOString()) {
+      db.prepare("UPDATE users SET plan = 'free', plan_expires_at = NULL WHERE id = ?").run(user.id);
+      Object.assign(user, {plan:"free", plan_expires_at:null});
+    }
     req.user = user;
     next();
   } catch {
@@ -181,34 +206,20 @@ function ownerRequired(req, res, next) {
   next();
 }
 
-function today() {
-  return new Date().toISOString().slice(0, 10);
-}
+/** The owner switches features on and off; a switched-off one refuses everyone else. */
+const feature = (name) => (req, res, next) => {
+  if (req.user?.role === "owner" || billing.settings().features[name]) return next();
+  res.status(403).json({error:"This feature is switched off"});
+};
 
-function getOrCreateUsage(userId) {
-  const date = today();
-  db.prepare("INSERT OR IGNORE INTO usage(user_id,date,count) VALUES(?,?,0)").run(userId,date);
-  return db.prepare("SELECT count FROM usage WHERE user_id = ? AND date = ?").get(userId,date);
-}
-
-function reserveUsage(user, res) {
-  if (user.plan !== "free") return true;
-  const date = today();
-  db.prepare("INSERT OR IGNORE INTO usage(user_id,date,count) VALUES(?,?,0)").run(user.id,date);
-  const result = db.prepare(
-    "UPDATE usage SET count = count + 1 WHERE user_id = ? AND date = ? AND count < 5"
-  ).run(user.id,date);
-  if (!result.changes) {
-    res.status(429).json({error:"The free daily limit of 5 uses has been reached. Try again tomorrow."});
-    return false;
+function reserveUsage(user, res, kind = "chat") {
+  const reservation = billing.reserve(user, kind);
+  if (!reservation) {
+    res.status(429).json({error:kind === "image"
+      ? "No images left today and not enough credits."
+      : "The daily limit has been reached and there are not enough credits."});
   }
-  return true;
-}
-
-function releaseUsage(user) {
-  if (user.plan !== "free") return;
-  const date = today();
-  db.prepare("UPDATE usage SET count = MAX(0,count - 1) WHERE user_id = ? AND date = ?").run(user.id,date);
+  return reservation;
 }
 
 function inTransaction(operation) {
@@ -244,7 +255,17 @@ app.get("/api/health", (_req, res) => {
   }
 });
 
+app.get("/api/config", (_req,res) => {
+  const {features, latestVersion, downloadUrl, supportUrl} = billing.settings();
+  res.json({
+    features:{...features, images:features.images && imageConfigured()},
+    plans:billing.plans().filter((plan) => plan.active),
+    latestVersion, downloadUrl, supportUrl,
+  });
+});
+
 app.post("/api/auth/register", async (req, res) => {
+  if (!billing.settings().features.registration) return res.status(403).json({error:"Registration is closed"});
   const name = String(req.body.name || "").trim().slice(0, 80);
   const email = String(req.body.email || "").trim().toLowerCase();
   const password = String(req.body.password || "");
@@ -258,9 +279,9 @@ app.post("/api/auth/register", async (req, res) => {
   const result = db.prepare(
     "INSERT INTO users(name,email,password_hash,role,plan) VALUES(?,?,?,?,?)"
   ).run(name,email,passwordHash,"user","free");
-  const user = db.prepare("SELECT id,name,email,role,plan,points FROM users WHERE id = ?").get(result.lastInsertRowid);
+  const user = db.prepare(`SELECT ${PUBLIC_USER} FROM users WHERE id = ?`).get(result.lastInsertRowid);
   audit(user.id,"account.registered",user.id,{email});
-  res.status(201).json({token:userToken(user),user});
+  res.status(201).json({token:userToken(user),user:publicUser(user)});
 });
 
 app.post("/api/auth/login", async (req, res) => {
@@ -270,21 +291,32 @@ app.post("/api/auth/login", async (req, res) => {
   if (!user || !(await bcrypt.compare(password,user.password_hash))) {
     return res.status(401).json({error:"Incorrect email or password"});
   }
-  const publicUser = db.prepare("SELECT id,name,email,role,plan,points FROM users WHERE id = ?").get(user.id);
+  if (user.disabled) return res.status(403).json({error:"This account is disabled"});
   audit(user.id,"account.login",user.id);
-  res.json({token:userToken(publicUser),user:publicUser});
+  res.json({token:userToken(user),user:publicUser(user)});
 });
 
-app.get("/api/me", authRequired, (req,res) => res.json(req.user));
+app.get("/api/me", authRequired, (req,res) => res.json(publicUser(req.user)));
 
-app.get("/api/usage", authRequired, (req,res) => {
-  const usage = getOrCreateUsage(req.user.id);
-  res.json({
-    plan:req.user.plan,
-    points:req.user.points,
-    limit:req.user.plan === "free" ? 5 : null,
-    remainingToday:req.user.plan === "free" ? Math.max(0,5-usage.count) : null,
-  });
+app.get("/api/usage", authRequired, (req,res) => res.json(billing.summary(req.user)));
+
+// Changing the password signs out every other device.
+app.post("/api/me/password", authRequired, async (req,res) => {
+  if (req.user.role === "owner") return res.status(400).json({error:"The owner password is set by OWNER_PASSWORD on the server"});
+  const next = String(req.body.password || "");
+  if (next.length < 8) return res.status(400).json({error:"Password must contain at least 8 characters"});
+  const row = db.prepare("SELECT password_hash FROM users WHERE id = ?").get(req.user.id);
+  if (!await bcrypt.compare(String(req.body.current || ""),row.password_hash)) {
+    return res.status(403).json({error:"The current password is incorrect"});
+  }
+  db.prepare("UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?")
+    .run(await bcrypt.hash(next,12),req.user.id);
+  res.json({token:userToken({id:req.user.id,token_version:req.user.token_version + 1})});
+});
+
+app.delete("/api/conversations", authRequired, (req,res) => {
+  db.prepare("DELETE FROM conversations WHERE user_id = ?").run(req.user.id);
+  res.status(204).end();
 });
 
 function conversationForUser(userId, conversationId, title) {
@@ -304,6 +336,7 @@ function readPrefs(body) {
   return {
     language:Object.hasOwn(LANGUAGES,body.language) ? body.language : "auto",
     mode:String(body.mode || "chat"),
+    voiceAnchor:String(body.voiceAnchor || "").slice(0,200),
   };
 }
 
@@ -320,7 +353,19 @@ function historyFor(userId, conversationId) {
   }));
 }
 
-function saveTurn(user, conversationId, userText, assistantText, title) {
+// In private mode nothing is stored; the client sends its own recent messages as context.
+const isPrivate = (body) => body.private === true || body.private === "true";
+
+function clientContext(context) {
+  if (!Array.isArray(context)) return [];
+  return context.slice(-10).map((message) => ({
+    role:message?.role === "assistant" ? "assistant" : "user",
+    content:String(message?.content || "").slice(0,4000),
+  })).filter((message) => message.content);
+}
+
+function saveTurn(user, conversationId, userText, assistantText, title, body = {}) {
+  if (isPrivate(body)) return null;
   const id = conversationForUser(user.id,conversationId,title || userText.slice(0,60));
   const insert = db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)");
   insert.run(id,"user",userText);
@@ -339,17 +384,24 @@ async function runAssistant({user, prompt, parts = [], source, body}) {
   if (switched) return {text:switched.text, preferences:{language:switched.language}};
   const {text, call} = await generateReply({
     system:systemPrompt(prefs),
-    history:historyFor(user.id,body.conversationId),
+    history:isPrivate(body) ? clientContext(body.context) : historyFor(user.id,body.conversationId),
     prompt,
     parts,
-    tools:TOOLS,
+    tools:billing.settings().features.images || user.role === "owner" ? TOOLS : TOOLS.filter((tool) => tool.name !== "generate_image"),
   });
   if (!call) return {text};
   const args = call.args;
   const result = {text:text || confirmation(call.name,args,prefs.language,prompt)};
   if (call.name === "generate_image") {
     const description = String(args.prompt || prompt);
-    result.imageUrl = await generateImage(description,{source});
+    const reservation = billing.reserve(user,"image");
+    if (!reservation) throw new ProviderError("No images left today and not enough credits.",429);
+    try {
+      result.imageUrl = await generateImage(description,{source});
+    } catch (error) {
+      reservation.refund();
+      throw error;
+    }
     result.imagePrompt = description;
     result.text = confirmation(call.name,args,prefs.language,prompt);
   } else if (call.name === "create_file") {
@@ -372,27 +424,28 @@ function storedReply(result) {
   return stored;
 }
 
-app.post("/api/chat", authRequired, async (req,res) => {
+app.post("/api/chat", authRequired, feature("chat"), async (req,res) => {
   const prompt = String(req.body.prompt || "").trim();
   if (!prompt) return res.status(400).json({error:"Prompt is required"});
   if (prompt.length > 20000) return res.status(413).json({error:"Prompt exceeds the 20,000 character limit"});
-  if (!reserveUsage(req.user,res)) return;
+  const reservation = reserveUsage(req.user,res);
+  if (!reservation) return;
   let providerSucceeded = false;
   try {
     const result = await runAssistant({user:req.user,prompt,body:req.body});
     providerSucceeded = true;
-    const conversationId = saveTurn(req.user,req.body.conversationId,prompt,storedReply(result));
+    const conversationId = saveTurn(req.user,req.body.conversationId,prompt,storedReply(result),undefined,req.body);
     audit(req.user.id,"ai.chat",conversationId,{mode:req.body.mode || "chat"});
     res.json({...result,conversationId});
   } catch (error) {
-    if (!providerSucceeded) releaseUsage(req.user);
+    if (!providerSucceeded) reservation.refund();
     res.status(error.status || 502).json({error:error.message});
   }
 });
 
 const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
-app.post("/api/analyze", authRequired, upload.single("file"), async (req,res) => {
+app.post("/api/analyze", authRequired, feature("files"), upload.single("file"), async (req,res) => {
   const prompt = String(req.body.prompt || "Analyze this file in detail.").trim();
   if (!req.file) return res.status(400).json({error:"A file is required"});
   if (prompt.length > 20000) return res.status(413).json({error:"Prompt exceeds the 20,000 character limit"});
@@ -409,7 +462,8 @@ app.post("/api/analyze", authRequired, upload.single("file"), async (req,res) =>
   if (isImageOrPdf && !env.GEMINI_API_KEY) {
     return res.status(503).json({error:"Image and PDF analysis requires GEMINI_API_KEY"});
   }
-  if (!reserveUsage(req.user,res)) return;
+  const reservation = reserveUsage(req.user,res,"file");
+  if (!reservation) return;
   let providerSucceeded = false;
   try {
     let fullPrompt = prompt;
@@ -427,36 +481,40 @@ app.post("/api/analyze", authRequired, upload.single("file"), async (req,res) =>
         : req.file.buffer.toString("utf8");
       fullPrompt = `Uploaded file "${fileName}":\n<file>\n${content.slice(0,150000)}\n</file>\n\nUser request: ${prompt}`;
     }
-    const result = await runAssistant({user:req.user,prompt:fullPrompt,parts,source,body:req.body});
+    // A multipart field carries the private-mode context as JSON.
+    let context;
+    try { context = JSON.parse(req.body.context || "[]"); } catch { context = []; }
+    const result = await runAssistant({user:req.user,prompt:fullPrompt,parts,source,body:{...req.body,context}});
     providerSucceeded = true;
     // Keep the document text in history so follow-up questions can use it.
     const stored = isImageOrPdf ? `[File: ${fileName}] ${prompt}` : `[File: ${fileName}] ${fullPrompt}`;
-    const conversationId = saveTurn(req.user,req.body.conversationId,stored,storedReply(result),`Analysis: ${fileName}`);
+    const conversationId = saveTurn(req.user,req.body.conversationId,stored,storedReply(result),`Analysis: ${fileName}`,req.body);
     audit(req.user.id,"file.analyzed",conversationId,{fileName});
     res.json({...result,conversationId});
   } catch (error) {
-    if (!providerSucceeded) releaseUsage(req.user);
+    if (!providerSucceeded) reservation.refund();
     res.status(error.status || 502).json({error:error.message});
   }
 });
 
-app.post("/api/image", authRequired, async (req,res) => {
+app.post("/api/image", authRequired, feature("images"), async (req,res) => {
   const prompt = String(req.body.prompt || "").trim();
   if (!prompt) return res.status(400).json({error:"Image description is required"});
   if (prompt.length > 20000) return res.status(413).json({error:"Prompt exceeds the 20,000 character limit"});
   if (!imageConfigured()) {
     return res.status(503).json({error:"Image generation is not configured. Add GEMINI_API_KEY or OPENAI_API_KEY to the server environment."});
   }
-  if (!reserveUsage(req.user,res)) return;
+  const reservation = reserveUsage(req.user,res,"image");
+  if (!reservation) return;
   let providerSucceeded = false;
   try {
     const imageUrl = await generateImage(prompt,{size:req.body.size});
     providerSucceeded = true;
-    const conversationId = saveTurn(req.user,req.body.conversationId,`Generate image: ${prompt}`,`![${imageAlt(prompt)}](${imageUrl})`,"Image generation");
+    const conversationId = saveTurn(req.user,req.body.conversationId,`Generate image: ${prompt}`,`![${imageAlt(prompt)}](${imageUrl})`,"Image generation",req.body);
     audit(req.user.id,"image.generated",conversationId);
     res.json({imageUrl,conversationId});
   } catch (error) {
-    if (!providerSucceeded) releaseUsage(req.user);
+    if (!providerSucceeded) reservation.refund();
     res.status(error.status || 502).json({error:error.message});
   }
 });
@@ -465,7 +523,7 @@ app.post("/api/image", authRequired, async (req,res) => {
 const voiceLimit = rateLimit({windowMs:60 * 1000, limit:30, standardHeaders:true, legacyHeaders:false,
   keyGenerator:(req) => `voice:${req.user.id}`, message:{error:"Too many voice requests. Wait a moment."}});
 
-app.post("/api/voice/transcribe", authRequired, voiceLimit, upload.single("file"), async (req,res) => {
+app.post("/api/voice/transcribe", authRequired, feature("voice"), voiceLimit, upload.single("file"), async (req,res) => {
   if (!req.file?.size) return res.status(400).json({error:"No audio was received"});
   if (!req.file.mimetype.startsWith("audio/")) return res.status(415).json({error:"Audio input is required"});
   const {language} = readPrefs(req.body);
@@ -479,7 +537,7 @@ app.post("/api/voice/transcribe", authRequired, voiceLimit, upload.single("file"
   }
 });
 
-app.post("/api/voice/speak", authRequired, voiceLimit, async (req,res) => {
+app.post("/api/voice/speak", authRequired, feature("voice"), voiceLimit, async (req,res) => {
   const text = String(req.body.text || "").trim();
   if (!text) return res.status(400).json({error:"Text is required"});
   if (text.length > 4000) return res.status(413).json({error:"Text is too long to read aloud"});
@@ -507,7 +565,8 @@ app.post("/api/video", authRequired, async (req,res) => {
   if (!env.OPENAI_API_KEY) {
     return res.status(503).json({error:"Video generation is not configured. Add OPENAI_API_KEY to the server environment."});
   }
-  if (!reserveUsage(req.user,res)) return;
+  const reservation = reserveUsage(req.user,res,"video");
+  if (!reservation) return;
   let providerSucceeded = false;
   try {
     const response = await fetch("https://api.openai.com/v1/videos",{
@@ -540,7 +599,7 @@ app.post("/api/video", authRequired, async (req,res) => {
       conversationId,
     });
   } catch (error) {
-    if (!providerSucceeded) releaseUsage(req.user);
+    if (!providerSucceeded) reservation.refund();
     res.status(error.status || 502).json({error:error.message});
   }
 });
@@ -658,9 +717,7 @@ app.post("/api/gifts/redeem", authRequired, (req,res) => {
     if (available.points) {
       db.prepare("UPDATE users SET points = points + ? WHERE id = ?").run(available.points,req.user.id);
     }
-    if (available.plan) {
-      db.prepare("UPDATE users SET plan = ? WHERE id = ?").run(available.plan,req.user.id);
-    }
+    if (available.plan) billing.assignPlan(req.user.id,available.plan);
     audit(req.user.id,"gift.redeemed",available.id,{giftPlan:available.plan,giftPoints:available.points});
     return available;
   });
@@ -690,7 +747,7 @@ app.post("/api/topups", authRequired, (req,res) => {
 
 app.get("/api/admin/users", authRequired, ownerRequired, (_req,res) => {
   const users = db.prepare(
-    "SELECT id,name,email,role,plan,points,created_at FROM users ORDER BY created_at DESC"
+    "SELECT id,name,email,role,plan,points,disabled,plan_expires_at,created_at FROM users ORDER BY created_at DESC"
   ).all();
   res.json(users);
 });
@@ -708,11 +765,39 @@ app.post("/api/admin/users/:id/points", authRequired, ownerRequired, (req,res) =
 
 app.post("/api/admin/users/:id/plan", authRequired, ownerRequired, (req,res) => {
   const plan = String(req.body.plan || "").trim();
-  if (!["free","pro"].includes(plan)) return res.status(400).json({error:"Plan must be free or pro"});
-  const result = db.prepare("UPDATE users SET plan = ? WHERE id = ?").run(plan,req.params.id);
-  if (!result.changes) return res.status(404).json({error:"User not found"});
+  if (!billing.plan(plan)) return res.status(400).json({error:"Unknown plan"});
+  if (!billing.assignPlan(req.params.id,plan)) return res.status(404).json({error:"User not found"});
   audit(req.user.id,"plan.updated",Number(req.params.id),{plan});
   res.json({message:"Plan updated"});
+});
+
+app.post("/api/admin/users/:id/disabled", authRequired, ownerRequired, (req,res) => {
+  const disabled = req.body.disabled === true ? 1 : 0;
+  const result = db.prepare("UPDATE users SET disabled = ? WHERE id = ? AND role != 'owner'").run(disabled,req.params.id);
+  if (!result.changes) return res.status(404).json({error:"User not found"});
+  audit(req.user.id,disabled ? "account.disabled" : "account.enabled",Number(req.params.id));
+  res.json({message:"Account updated"});
+});
+
+app.get("/api/admin/overview", authRequired, ownerRequired, (_req,res) => {
+  res.json({
+    stats:billing.stats(),
+    settings:billing.settings(),
+    plans:billing.plans(),
+    services:{gemini:Boolean(env.GEMINI_API_KEY),openai:Boolean(env.OPENAI_API_KEY),volume:Boolean(env.RAILWAY_VOLUME_MOUNT_PATH || env.DATABASE_PATH)},
+  });
+});
+
+app.post("/api/admin/settings", authRequired, ownerRequired, (req,res) => {
+  const settings = billing.saveSettings(req.body);
+  audit(req.user.id,"settings.updated",null,req.body);
+  res.json(settings);
+});
+
+app.post("/api/admin/plans", authRequired, ownerRequired, (req,res) => {
+  const plan = billing.savePlan(req.body);
+  audit(req.user.id,"plan.saved",null,plan);
+  res.json(plan);
 });
 
 app.post("/api/admin/gifts", authRequired, ownerRequired, (req,res) => {
@@ -723,7 +808,7 @@ app.post("/api/admin/gifts", authRequired, ownerRequired, (req,res) => {
   if (!Number.isSafeInteger(points) || points < 0 || points > 1_000_000_000) {
     return res.status(400).json({error:"Points must be a whole number between 0 and 1,000,000,000"});
   }
-  if (plan && !["free","pro"].includes(plan)) return res.status(400).json({error:"Gift plan must be free or pro"});
+  if (plan && !billing.plan(plan)) return res.status(400).json({error:"Unknown gift plan"});
   if (points === 0 && !plan) return res.status(400).json({error:"A gift must include points or a plan"});
   try {
     const result = db.prepare(
@@ -785,7 +870,8 @@ app.get("/api/admin/audit", authRequired, ownerRequired, (_req,res) => {
 
 const distDir = path.join(root,"dist");
 if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir,{maxAge:"1h"}));
+  // Asset names carry a hash; the page itself must be checked on every visit so updates arrive.
+  app.use(express.static(distDir,{maxAge:"1h",setHeaders:(res,file) => { if (file.endsWith(".html")) res.set("Cache-Control","no-cache"); }}));
   app.get("/{*splat}", (_req,res) => res.sendFile(path.join(distDir,"index.html")));
 }
 
@@ -793,6 +879,7 @@ app.use((error,_req,res,_next) => {
   if (error instanceof multer.MulterError) {
     return res.status(400).json({error:error.code === "LIMIT_FILE_SIZE" ? "File exceeds the 20 MB limit" : error.message});
   }
+  if (error.status === 400) return res.status(400).json({error:error.message});
   console.error(error);
   res.status(error.status && error.status < 500 ? error.status : 500).json({error:"An unexpected server error occurred"});
 });
@@ -802,6 +889,6 @@ export {app,db};
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   await seedOwner();
   app.listen(port,"0.0.0.0",() => {
-    console.log(`KAIROFORGE API listening on http://0.0.0.0:${port}`);
+    console.log(`ZYVORA AI listening on http://0.0.0.0:${port}`);
   });
 }
