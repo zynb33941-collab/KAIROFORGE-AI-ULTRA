@@ -1,7 +1,7 @@
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
-import rateLimit from "express-rate-limit";
+import {rateLimit} from "express-rate-limit";
 import multer from "multer";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -10,6 +10,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
+import mammoth from "mammoth";
+import {generateReply, generateImage, imageConfigured, transcribe, speak, ProviderError} from "./providers.js";
+import {LANGUAGES, TOOLS, systemPrompt, developerAnswer, languageCommand, confirmation} from "./assistant.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
@@ -23,9 +26,13 @@ if (isProduction && !env.APP_ORIGIN) {
   throw new Error("Production requires APP_ORIGIN to restrict cross-origin API access");
 }
 const jwtSecret = env.JWT_SECRET || randomBytes(32).toString("base64url");
-const allowedOrigins = env.APP_ORIGIN
-  ? env.APP_ORIGIN.split(",").map((origin) => origin.trim()).filter(Boolean)
-  : ["http://localhost:5173","http://127.0.0.1:5173","https://localhost","capacitor://localhost"];
+// The installed Android/iOS app always calls from these WebView origins.
+const allowedOrigins = [
+  "https://localhost","capacitor://localhost",
+  ...(env.APP_ORIGIN
+    ? env.APP_ORIGIN.split(",").map((origin) => origin.trim()).filter(Boolean)
+    : ["http://localhost:5173","http://127.0.0.1:5173"]),
+];
 const databasePath = path.resolve(root, env.DATABASE_PATH || "./data/kairoforge.sqlite");
 fs.mkdirSync(path.dirname(databasePath), {recursive:true});
 const db = new DatabaseSync(databasePath);
@@ -118,6 +125,8 @@ async function seedOwner() {
 
 const app = express();
 app.disable("x-powered-by");
+// One proxy (Railway's edge) sits in front; without this every user shares one rate limit.
+app.set("trust proxy",1);
 app.use(helmet({contentSecurityPolicy:false, crossOriginEmbedderPolicy:false}));
 app.use(cors({
   origin(origin,callback) {
@@ -225,6 +234,7 @@ app.get("/api/health", (_req, res) => {
     database:"ok",
     geminiConfigured:Boolean(env.GEMINI_API_KEY),
     openAiConfigured:Boolean(env.OPENAI_API_KEY),
+    imageConfigured:imageConfigured(),
     });
   } catch (error) {
     res.status(503).json({status:"unavailable",database:"error",error:error.message});
@@ -287,56 +297,76 @@ function conversationForUser(userId, conversationId, title) {
   return result.lastInsertRowid;
 }
 
-async function callGemini(prompt, parts = []) {
-  if (!env.GEMINI_API_KEY) {
-    const error = new Error("Gemini API key is not configured. Add GEMINI_API_KEY to the server environment.");
-    error.status = 503;
-    throw error;
-  }
-  const model = env.GEMINI_MODEL || "gemini-2.5-flash";
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
-    {
-      method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({
-        contents:[{role:"user",parts:[{text:prompt},...parts]}],
-        generationConfig:{temperature:0.7},
-      }),
-    }
-  );
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error?.message || `Gemini request failed (${response.status})`);
-  const text = data.candidates?.[0]?.content?.parts?.map((part) => part.text || "").join("")?.trim();
-  if (!text) throw new Error("Gemini returned no text response");
-  return text;
+function readPrefs(body) {
+  return {
+    language:Object.hasOwn(LANGUAGES,body.language) ? body.language : "auto",
+    mode:String(body.mode || "chat"),
+  };
 }
 
-async function callOpenAiText(prompt) {
-  if (!env.OPENAI_API_KEY) {
-    const error = new Error("No text provider is configured. Add GEMINI_API_KEY or OPENAI_API_KEY.");
-    error.status = 503;
-    throw error;
-  }
-  const response = await fetch("https://api.openai.com/v1/chat/completions", {
-    method:"POST",
-    headers:{
-      Authorization:`Bearer ${env.OPENAI_API_KEY}`,
-      "Content-Type":"application/json",
-    },
-    body:JSON.stringify({
-      model:env.OPENAI_TEXT_MODEL || "gpt-4o-mini",
-      messages:[{role:"user",content:prompt}],
-    }),
+const IMAGE_MARKDOWN = /!\[([^\]]*)\]\((?:data:|https?:)[^)]*\)/g;
+
+function historyFor(userId, conversationId) {
+  if (!conversationId) return [];
+  return db.prepare(`
+    SELECT m.role,m.content FROM messages m JOIN conversations c ON c.id = m.conversation_id
+    WHERE c.id = ? AND c.user_id = ? ORDER BY m.id DESC LIMIT 20
+  `).all(conversationId,userId).reverse().map((message) => ({
+    role:message.role,
+    content:message.content.replace(IMAGE_MARKDOWN,"[Generated image: $1]").slice(0,8000),
+  }));
+}
+
+function saveTurn(user, conversationId, userText, assistantText, title) {
+  const id = conversationForUser(user.id,conversationId,title || userText.slice(0,60));
+  const insert = db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)");
+  insert.run(id,"user",userText);
+  insert.run(id,"assistant",assistantText);
+  return id;
+}
+
+const imageAlt = (prompt) => prompt.replace(/[\[\]\r\n]+/g," ").slice(0,500);
+
+/** Run one assistant turn, including any action the model asked for. */
+async function runAssistant({user, prompt, parts = [], source, body}) {
+  const prefs = readPrefs(body);
+  const fixed = parts.length ? null : developerAnswer(prompt,prefs.language);
+  if (fixed) return {text:fixed};
+  const switched = parts.length ? null : languageCommand(prompt);
+  if (switched) return {text:switched.text, preferences:{language:switched.language}};
+  const {text, call} = await generateReply({
+    system:systemPrompt(prefs),
+    history:historyFor(user.id,body.conversationId),
+    prompt,
+    parts,
+    tools:TOOLS,
   });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error?.message || `OpenAI request failed (${response.status})`);
-  return data.choices?.[0]?.message?.content?.trim();
+  if (!call) return {text};
+  const args = call.args;
+  const result = {text:text || confirmation(call.name,args,prefs.language,prompt)};
+  if (call.name === "generate_image") {
+    const description = String(args.prompt || prompt);
+    result.imageUrl = await generateImage(description,{source});
+    result.imagePrompt = description;
+    result.text = confirmation(call.name,args,prefs.language,prompt);
+  } else if (call.name === "create_file") {
+    result.file = {
+      name:String(args.filename || "file.txt").replace(/[^\p{L}\p{N}._ -]+/gu,"_").slice(-100),
+      content:String(args.content || ""),
+    };
+  } else if (call.name === "set_preferences") {
+    result.preferences = args;
+  } else if (call.name === "app_command") {
+    result.command = String(args.command || "");
+  }
+  return result;
 }
 
-async function generateText(prompt) {
-  if (env.GEMINI_API_KEY) return callGemini(prompt);
-  return callOpenAiText(prompt);
+function storedReply(result) {
+  let stored = result.text;
+  if (result.imageUrl) stored += `\n![${imageAlt(result.imagePrompt)}](${result.imageUrl})`;
+  if (result.file) stored += `\n\n${result.file.name}:\n${result.file.content}`;
+  return stored;
 }
 
 app.post("/api/chat", authRequired, async (req,res) => {
@@ -344,36 +374,33 @@ app.post("/api/chat", authRequired, async (req,res) => {
   if (!prompt) return res.status(400).json({error:"Prompt is required"});
   if (prompt.length > 20000) return res.status(413).json({error:"Prompt exceeds the 20,000 character limit"});
   if (!reserveUsage(req.user,res)) return;
-  const modePrompts = {
-    writing:"You are a professional writing assistant. Improve clarity and preserve the user's intent.",
-    coding:"You are a senior software engineer. Give correct, secure, practical code guidance.",
-    translate:"You are a professional Arabic-English translator. Preserve meaning and natural style.",
-    math:"You are a patient mathematics and school tutor. Explain steps clearly.",
-  };
-  const prefix = modePrompts[req.body.mode] ? `${modePrompts[req.body.mode]}\n\n` : "";
   let providerSucceeded = false;
   try {
-    const text = await generateText(prefix + prompt);
+    const result = await runAssistant({user:req.user,prompt,body:req.body});
     providerSucceeded = true;
-    const conversationId = conversationForUser(req.user.id,req.body.conversationId,prompt.slice(0,60));
-    db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"user",prompt);
-    db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"assistant",text);
+    const conversationId = saveTurn(req.user,req.body.conversationId,prompt,storedReply(result));
     audit(req.user.id,"ai.chat",conversationId,{mode:req.body.mode || "chat"});
-    res.json({text,conversationId});
+    res.json({...result,conversationId});
   } catch (error) {
     if (!providerSucceeded) releaseUsage(req.user);
     res.status(error.status || 502).json({error:error.message});
   }
 });
 
+const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
 app.post("/api/analyze", authRequired, upload.single("file"), async (req,res) => {
   const prompt = String(req.body.prompt || "Analyze this file in detail.").trim();
   if (!req.file) return res.status(400).json({error:"A file is required"});
   if (prompt.length > 20000) return res.status(413).json({error:"Prompt exceeds the 20,000 character limit"});
-  const isImageOrPdf = req.file.mimetype.startsWith("image/") || req.file.mimetype === "application/pdf";
+  // multer reads the multipart filename as latin1; Arabic names arrive as UTF-8 bytes.
+  const fileName = Buffer.from(req.file.originalname,"latin1").toString("utf8");
+  const isImage = /^image\/(png|jpe?g|webp|gif|heic|heif)$/.test(req.file.mimetype);
+  const isImageOrPdf = isImage || req.file.mimetype === "application/pdf";
+  const isDocx = req.file.mimetype === DOCX || /\.docx$/i.test(fileName);
   const isText = req.file.mimetype.startsWith("text/") ||
-    /\.(txt|md|csv|json|js|ts|html|css|xml|yaml|yml)$/i.test(req.file.originalname);
-  if (!isImageOrPdf && !isText) {
+    /\.(txt|md|csv|json|js|ts|jsx|tsx|py|java|kt|c|cpp|cs|php|sql|html|css|xml|yaml|yml|log)$/i.test(fileName);
+  if (!isImageOrPdf && !isText && !isDocx) {
     return res.status(415).json({error:"This file type is not supported for direct document analysis"});
   }
   if (isImageOrPdf && !env.GEMINI_API_KEY) {
@@ -382,20 +409,28 @@ app.post("/api/analyze", authRequired, upload.single("file"), async (req,res) =>
   if (!reserveUsage(req.user,res)) return;
   let providerSucceeded = false;
   try {
-    let text;
+    let fullPrompt = prompt;
+    let parts = [];
+    let source;
     if (isImageOrPdf) {
-      text = await callGemini(prompt,[{
-        inlineData:{mimeType:req.file.mimetype,data:req.file.buffer.toString("base64")},
-      }]);
+      const inline = {mimeType:req.file.mimetype,data:req.file.buffer.toString("base64")};
+      parts = [{inlineData:inline}];
+      if (isImage) source = inline;
     } else {
-      text = await generateText(`Analyze the following uploaded file named "${req.file.originalname}".\n\n${req.file.buffer.toString("utf8").slice(0,150000)}\n\nUser request: ${prompt}`);
+      const content = isDocx
+        ? (await mammoth.extractRawText({buffer:req.file.buffer}).catch(() => {
+          throw new ProviderError("This Word document could not be read",415);
+        })).value
+        : req.file.buffer.toString("utf8");
+      fullPrompt = `Uploaded file "${fileName}":\n<file>\n${content.slice(0,150000)}\n</file>\n\nUser request: ${prompt}`;
     }
+    const result = await runAssistant({user:req.user,prompt:fullPrompt,parts,source,body:req.body});
     providerSucceeded = true;
-    const conversationId = conversationForUser(req.user.id,req.body.conversationId,`Analysis: ${req.file.originalname}`);
-    db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"user",`[File: ${req.file.originalname}] ${prompt}`);
-    db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"assistant",text);
-    audit(req.user.id,"file.analyzed",conversationId,{fileName:req.file.originalname});
-    res.json({text,conversationId});
+    // Keep the document text in history so follow-up questions can use it.
+    const stored = isImageOrPdf ? `[File: ${fileName}] ${prompt}` : `[File: ${fileName}] ${fullPrompt}`;
+    const conversationId = saveTurn(req.user,req.body.conversationId,stored,storedReply(result),`Analysis: ${fileName}`);
+    audit(req.user.id,"file.analyzed",conversationId,{fileName});
+    res.json({...result,conversationId});
   } catch (error) {
     if (!providerSucceeded) releaseUsage(req.user);
     res.status(error.status || 502).json({error:error.message});
@@ -406,40 +441,60 @@ app.post("/api/image", authRequired, async (req,res) => {
   const prompt = String(req.body.prompt || "").trim();
   if (!prompt) return res.status(400).json({error:"Image description is required"});
   if (prompt.length > 20000) return res.status(413).json({error:"Prompt exceeds the 20,000 character limit"});
-  if (!env.OPENAI_API_KEY) {
-    return res.status(503).json({error:"Image generation is not configured. Add OPENAI_API_KEY to the server environment."});
+  if (!imageConfigured()) {
+    return res.status(503).json({error:"Image generation is not configured. Add GEMINI_API_KEY or OPENAI_API_KEY to the server environment."});
   }
   if (!reserveUsage(req.user,res)) return;
   let providerSucceeded = false;
   try {
-    const response = await fetch("https://api.openai.com/v1/images/generations",{
-      method:"POST",
-      headers:{
-        Authorization:`Bearer ${env.OPENAI_API_KEY}`,
-        "Content-Type":"application/json",
-      },
-      body:JSON.stringify({
-        model:env.OPENAI_IMAGE_MODEL || "gpt-image-1",
-        prompt,
-        size:req.body.size || "1024x1024",
-      }),
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error?.message || `Image generation failed (${response.status})`);
-    const item = data.data?.[0];
-    if (!item) throw new Error("The image provider returned no image");
-    const imageUrl = item.url || (item.b64_json ? `data:image/png;base64,${item.b64_json}` : "");
-    if (!imageUrl) throw new Error("The image provider returned an unsupported response");
+    const imageUrl = await generateImage(prompt,{size:req.body.size});
     providerSucceeded = true;
-    const conversationId = conversationForUser(req.user.id,req.body.conversationId,"Image generation");
-    db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"user",`Generate image: ${prompt}`);
-    db.prepare("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)").run(conversationId,"assistant",`![Generated image](${imageUrl})`);
+    const conversationId = saveTurn(req.user,req.body.conversationId,`Generate image: ${prompt}`,`![${imageAlt(prompt)}](${imageUrl})`,"Image generation");
     audit(req.user.id,"image.generated",conversationId);
     res.json({imageUrl,conversationId});
   } catch (error) {
     if (!providerSucceeded) releaseUsage(req.user);
     res.status(error.status || 502).json({error:error.message});
   }
+});
+
+// Voice in and out. Only the assistant turn counts against the free daily limit.
+const voiceLimit = rateLimit({windowMs:60 * 1000, limit:30, standardHeaders:true, legacyHeaders:false,
+  keyGenerator:(req) => `voice:${req.user.id}`, message:{error:"Too many voice requests. Wait a moment."}});
+
+app.post("/api/voice/transcribe", authRequired, voiceLimit, upload.single("file"), async (req,res) => {
+  if (!req.file?.size) return res.status(400).json({error:"No audio was received"});
+  if (!req.file.mimetype.startsWith("audio/")) return res.status(415).json({error:"Audio input is required"});
+  const {language} = readPrefs(req.body);
+  const hint = LANGUAGES[language]
+    ? `The speaker is expected to use ${LANGUAGES[language].name}.`
+    : "The speaker most likely uses Arabic (often Iraqi dialect) or English.";
+  try {
+    res.json({text:await transcribe(req.file.buffer,req.file.mimetype,hint)});
+  } catch (error) {
+    res.status(error.status || 502).json({error:error.message});
+  }
+});
+
+app.post("/api/voice/speak", authRequired, voiceLimit, async (req,res) => {
+  const text = String(req.body.text || "").trim();
+  if (!text) return res.status(400).json({error:"Text is required"});
+  if (text.length > 4000) return res.status(413).json({error:"Text is too long to read aloud"});
+  const {language} = readPrefs(req.body);
+  try {
+    const audio = await speak({text,voice:req.body.voice,style:LANGUAGES[language]?.style});
+    res.set("Content-Type",audio.mimeType);
+    res.set("Cache-Control","private, no-store");
+    res.send(audio.buffer);
+  } catch (error) {
+    res.status(error.status || 502).json({error:error.message});
+  }
+});
+
+// Video is switched off in this edition; the routes stay for a later release.
+app.use("/api/video", (_req,res,next) => {
+  if (env.ENABLE_VIDEO === "true") return next();
+  res.status(404).json({error:"Video generation is not available"});
 });
 
 app.post("/api/video", authRequired, async (req,res) => {
@@ -736,7 +791,7 @@ app.use((error,_req,res,_next) => {
     return res.status(400).json({error:error.code === "LIMIT_FILE_SIZE" ? "File exceeds the 20 MB limit" : error.message});
   }
   console.error(error);
-  res.status(500).json({error:"An unexpected server error occurred"});
+  res.status(error.status && error.status < 500 ? error.status : 500).json({error:"An unexpected server error occurred"});
 });
 
 export {app,db};

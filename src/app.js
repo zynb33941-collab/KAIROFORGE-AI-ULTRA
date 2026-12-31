@@ -1,680 +1,525 @@
 import "./styles.css";
+import {api, session} from "./api.js";
+import {listen, playBlob, deviceSpeak, stopSpeaking} from "./voice.js";
+import {copyText, save, share} from "./platform.js";
+import {LANGUAGE_NAMES, STRINGS} from "./i18n.js";
+import {accountSection} from "./account.js";
 
-const savedLanguage = localStorage.getItem("kf-language") || "en";
-let language = savedLanguage;
-let token = localStorage.getItem("kf-token") || "";
-let account = null;
-let currentConversation = null;
+const defaults = {language:"auto", voice:"male", rate:1, readAloud:true, handsFree:true};
+let prefs = defaults;
+try { prefs = {...defaults, ...JSON.parse(localStorage.getItem("kf-prefs") || "{}")}; } catch { /* corrupted preferences */ }
+let ui = localStorage.getItem("kf-language") === "en" ? "en" : "ar";
+
+let conversationId = null;
 let attachment = null;
-let voicePeer = null;
-let voiceStream = null;
-let mode = "chat";
-const apiBase = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
+let state = "idle";
+let turn = 0;               // bumping it makes every pending step of the old turn a no-op
+let recording = null;
+let controller = null;
+let voiceSession = false;   // true while a spoken conversation keeps re-opening the microphone
+let lastResult = null;      // the newest assistant result, for "save that" / "share it"
 
-const copy = {
-  en: {
-    newChat:"New chat", assistant:"Assistant", chat:"AI Chat", voice:"Real-time Voice",
-    image:"Image Studio", video:"Video Studio", analyze:"Analyze", writing:"Writing",
-    coding:"Coding", translate:"Translate", math:"Math & School", login:"Sign in",
-    account:"Account", welcome:"What can I help you build?", subtitle:"Chat, create, analyze, translate, and learn.",
-    placeholder:"Ask anything...",
-    signOut:"Sign out", giftCode:"Gift code", redeem:"Redeem", topup:"Ki Card top-up",
-    amount:"Points amount", reference:"Payment reference", submit:"Submit request",
-    pendingTopups:"Your top-up requests", ownerDashboard:"Owner dashboard",
-    refresh:"Refresh", createGift:"Create gift", points:"Points", plan:"Plan",
-    support:"Support on Telegram", free:"Free", pro:"Pro",
-    general:"General intelligence", liveMic:"Live microphone", generateImages:"Generate images",
-    generateVideos:"Generate videos", analyzeFiles:"Image / PDF / files",
-    draftImprove:"Draft & improve", codeDebug:"Code & debug", languagePair:"Arabic & English",
-    signInRequired:"Sign in to start", accountLoadFailed:"Could not load account data.",
-    logoutConfirm:"Sign out of this account?",
-    videoPending:"Video generation is processing",
-    videoReady:"Your video is ready.",
-    apiUnavailable:"Could not reach the server. Check your API URL and connection.",
-  },
-  ar: {
-    newChat:"محادثة جديدة", assistant:"المساعد", chat:"محادثة الذكاء", voice:"المحادثة الصوتية",
-    image:"استوديو الصور", video:"استوديو الفيديو", analyze:"تحليل", writing:"كتابة",
-    coding:"برمجة", translate:"ترجمة", math:"رياضيات ومدرسة", login:"تسجيل الدخول",
-    account:"الحساب", welcome:"ماذا يمكنني مساعدتك في بناءه؟", subtitle:"تحدث وأنشئ وحلل وترجم وتعلم.",
-    placeholder:"اسألني أي شيء...",
-    signOut:"تسجيل الخروج", giftCode:"رمز الهدية", redeem:"استرداد", topup:"شحن بطاقة Ki",
-    amount:"عدد النقاط", reference:"مرجع الدفع", submit:"إرسال الطلب",
-    pendingTopups:"طلبات الشحن", ownerDashboard:"لوحة المالك",
-    refresh:"تحديث", createGift:"إنشاء هدية", points:"النقاط", plan:"الخطة",
-    support:"الدعم عبر تيليجرام", free:"مجانية", pro:"احترافية",
-    general:"مساعد ذكي", liveMic:"ميكروفون مباشر", generateImages:"إنشاء صور",
-    generateVideos:"إنشاء فيديو", analyzeFiles:"صور / PDF / ملفات",
-    draftImprove:"صياغة وتحسين", codeDebug:"برمجة وتصحيح", languagePair:"العربية والإنجليزية",
-    signInRequired:"سجّل الدخول للبدء", accountLoadFailed:"تعذر تحميل بيانات الحساب.",
-    logoutConfirm:"هل تريد تسجيل الخروج؟",
-    videoPending:"جارٍ تجهيز الفيديو",
-    videoReady:"الفيديو جاهز.",
-    apiUnavailable:"تعذر الاتصال بالخادم. تحقق من رابط API والاتصال.",
-  }
-};
+const t = (key) => STRINGS[ui][key];
+const $ = (selector) => document.querySelector(selector);
 
-function api(path, options = {}) {
-  return fetch(`${apiBase}${path}`, {
-    ...options,
-    headers: {
-      ...(options.body instanceof FormData ? {} : {"Content-Type":"application/json"}),
-      ...(token ? {Authorization:`Bearer ${token}`} : {}),
-      ...options.headers,
-    },
-  });
+/** Small DOM builder; text always goes through textContent. */
+export function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter(Boolean));
+  return node;
 }
 
-async function readJson(response) {
-  try {
-    return await response.json();
-  } catch {
-    throw new Error(copy[language].apiUnavailable);
-  }
+const ICONS = {
+  mic:'<path d="M12 15a3.5 3.5 0 0 0 3.500-3.500v-5a3.5 3.5 0 0 0-7 0v5A3.5 3.5 0 0 0 12 15Z"/><path d="M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3"/>',
+  stop:'<rect x="7" y="7" width="10" height="10" rx="2"/>',
+  send:'<path d="M4 12 20 4l-6 16-2.500-6.500Z"/>',
+  attach:'<path d="m20 11-8.500 8.500a5 5 0 0 1-7-7L13 4a3.300 3.300 0 0 1 4.700 4.700l-8.500 8.500a1.700 1.700 0 0 1-2.400-2.400L14.500 7"/>',
+  history:'<path d="M4 12a8 8 0 1 0 2.500-5.800L4 8.500M4 4v4.500h4.500M12 8v4.500l3 2"/>',
+  settings:'<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  close:'<path d="m6 6 12 12M18 6 6 18"/>',
+};
+const icon = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+
+function iconButton(name, label, onclick, className = "icon-button") {
+  const button = el("button", {type:"button", className, title:label, ariaLabel:label, onclick});
+  button.innerHTML = icon(name);
+  return button;
 }
 
 function render() {
-  const t = copy[language];
-  document.documentElement.lang = language;
-  document.documentElement.dir = language === "ar" ? "rtl" : "ltr";
-  document.querySelector("#app").innerHTML = `
+  document.documentElement.lang = ui;
+  document.documentElement.dir = ui === "ar" ? "rtl" : "ltr";
+  $("#app").innerHTML = `
+    <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
     <div class="shell">
-      <aside class="sidebar" id="sidebar">
-        <div class="brand"><div class="logo">A</div><div>KAIROFORGE <span>ULTRA</span></div></div>
-        <button class="new-chat" id="new-chat">＋ ${t.newChat}</button>
-        <div class="conversations" id="conversations"></div>
-        <div class="side-actions">
-          <button id="account-button">◉ ${t.account}</button>
-          <a class="support-link" href="https://t.me/V6v5V" target="_blank" rel="noopener noreferrer">↗ ${t.support}</a>
-        </div>
-        <div class="usage" id="usage"></div>
-      </aside>
-      <main class="main">
-        <header class="topbar">
-          <button class="icon-button" id="menu-button">☰</button>
-          <div>${t.assistant}</div>
-          <div class="topbar-actions">
-            <button class="lang-button" id="lang-button">${language === "en" ? "العربية" : "English"}</button>
-            <button class="icon-button" id="login-button">${token ? t.account : t.login}</button>
-          </div>
-        </header>
-        <div class="content">
-          <section class="chat">
-            <div class="messages" id="messages"></div>
-            <div class="welcome" id="welcome">
-              <h1>${t.welcome.replace(" ", " ")}</h1>
-              <p>${t.subtitle}</p>
-              <div class="feature-grid">
-                ${feature("chat","💬",t.chat,t.general)}
-                ${feature("voice","◉",t.voice,t.liveMic)}
-                ${feature("image","▧",t.image,t.generateImages)}
-                ${feature("video","▶",t.video,t.generateVideos)}
-                ${feature("analyze","⌕",t.analyze,t.analyzeFiles)}
-                ${feature("writing","✎",t.writing,t.draftImprove)}
-                ${feature("coding","‹›",t.coding,t.codeDebug)}
-                ${feature("translate","文",t.translate,t.languagePair)}
-              </div>
-            </div>
-            <div class="composer-wrap">
-              <div class="attachment-name" id="attachment-name"></div>
-              <div class="composer">
-                <button class="tool-button" id="attach-button" title="Attach file">＋</button>
-                <textarea id="prompt" rows="1" placeholder="${t.placeholder}"></textarea>
-                <button class="tool-button" id="voice-button" title="${t.voice}">◉</button>
-                <button class="send-button" id="send-button">➤</button>
-              </div>
-              <input type="file" id="file-input" class="hidden" accept="image/*,.pdf,.txt,.md,.csv,.json,.js,.ts,.html,.css,.xml,.yaml,.yml" />
-            </div>
-          </section>
+      <header class="topbar">
+        <div class="brand"><img src="/favicon.svg" alt="" width="40" height="40">
+          <div><strong>KAIROFORGE <span>AI ULTRA</span></strong><small>${t("developer")}</small></div></div>
+        <div class="top-actions"></div>
+      </header>
+      <div class="statusline"><span class="dot" id="dot"></span><span id="connection"></span><span id="usage"></span></div>
+      <main class="messages" id="messages" aria-live="polite">
+        <div class="welcome" id="welcome">
+          <div class="core" aria-hidden="true"><i></i><i></i><i></i></div>
+          <h1>KAIROFORGE <span>AI ULTRA</span></h1>
+          <p class="edition">TITAN EXCLUSIVE EDITION</p>
+          <p>${t("hello")}</p>
+          <p class="examples">${t("examples")}</p>
+          <p class="examples">${t("developer")}</p>
         </div>
       </main>
-    </div>
-    <div class="modal-backdrop hidden" id="auth-modal">
-      <div class="modal">
-        <h2 id="auth-title">${t.login}</h2>
-        <div id="auth-fields">
-          <input id="auth-name" placeholder="${language === "ar" ? "الاسم" : "Name"}" />
-          <input id="auth-email" type="email" placeholder="Email" />
-          <input id="auth-password" type="password" placeholder="${language === "ar" ? "كلمة المرور" : "Password"}" />
-          <div class="status" id="auth-status"></div>
-          <div class="modal-actions">
-            <button id="auth-login">${t.login}</button>
-            <button class="primary" id="auth-register">${language === "ar" ? "إنشاء حساب" : "Create account"}</button>
-            <button id="auth-close">×</button>
-          </div>
+      <footer class="dock">
+        <div class="stage"><div class="wave" id="wave" aria-hidden="true">${"<i></i>".repeat(21)}</div>
+          <div class="state" id="state" role="status"></div></div>
+        <div class="attachment hidden" id="attachment"></div>
+        <div class="composer" id="composer">
+          <textarea id="prompt" rows="1" maxlength="20000" placeholder="${t("placeholder")}"></textarea>
         </div>
-        <section id="account-panel" class="hidden">
-          <p id="account-summary"></p>
-          <form id="gift-form" class="account-form">
-            <label>${t.giftCode}<input id="gift-code" maxlength="64" required /></label>
-            <button class="primary">${t.redeem}</button>
-          </form>
-          <form id="topup-form" class="account-form">
-            <strong>${t.topup}</strong>
-            <label>${t.amount}<input id="topup-amount" type="number" min="1" max="1000000000" step="1" required /></label>
-            <label>${t.reference}<input id="topup-reference" maxlength="200" /></label>
-            <button class="primary">${t.submit}</button>
-          </form>
-          <div id="user-topups"></div>
-          <section id="owner-panel" class="hidden">
-            <h3>${t.ownerDashboard}</h3>
-            <button id="owner-refresh">${t.refresh}</button>
-            <form id="owner-gift-form" class="account-form">
-              <strong>${t.createGift}</strong>
-              <label>${t.giftCode}<input id="owner-gift-code" maxlength="64" required /></label>
-              <label>${t.points}<input id="owner-gift-points" type="number" min="0" max="1000000000" step="1" value="0" /></label>
-              <label>${t.plan}<select id="owner-gift-plan"><option value="">—</option><option value="pro">${t.pro}</option></select></label>
-              <button class="primary">${t.createGift}</button>
-            </form>
-            <h4>${language === "ar" ? "المستخدمون" : "Users"}</h4>
-            <div class="admin-list" id="owner-users"></div>
-            <h4>${language === "ar" ? "طلبات الشحن" : "Top-up requests"}</h4>
-            <div class="admin-list" id="owner-topups"></div>
-            <h4>${language === "ar" ? "سجل التدقيق" : "Audit log"}</h4>
-            <div class="admin-list" id="owner-audit"></div>
-          </section>
-          <div class="status" id="account-status" role="status"></div>
-          <div class="modal-actions">
-            <button id="logout-button">${t.signOut}</button>
-            <button id="account-close">×</button>
-          </div>
-        </div>
-      </div>
+        <input type="file" id="file" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.docx,.txt,.md,.csv,.json,.js,.ts,.jsx,.tsx,.py,.java,.kt,.c,.cpp,.cs,.php,.sql,.html,.css,.xml,.yaml,.yml,.log">
+      </footer>
     </div>
-  `;
-  bindEvents();
-  refreshConversations();
+    <dialog id="sheet"></dialog>`;
+  $(".top-actions").append(
+    iconButton("history", t("history"), openHistory),
+    iconButton("settings", t("settings"), openSettings),
+  );
+  $("#composer").prepend(iconButton("attach", t("attach"), () => $("#file").click()));
+  $("#composer").append(
+    iconButton("send", t("send"), submit, "icon-button send"),
+    iconButton("mic", t("mic"), micPressed, "mic"),
+  );
+  $("#prompt").onkeydown = (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); submit(); }
+  };
+  $("#prompt").oninput = (event) => {
+    event.target.style.height = "auto";
+    event.target.style.height = `${Math.min(event.target.scrollHeight, 140)}px`;
+  };
+  $("#file").onchange = (event) => {
+    const file = event.target.files[0];
+    event.target.value = "";
+    if (!file) return;
+    if (file.size > 20 * 1024 * 1024) return notice(t("tooBig"), true);
+    setAttachment(file);
+  };
+  setState(state);
+  checkConnection();
+}
+
+function setAttachment(file) {
+  attachment = file;
+  const box = $("#attachment");
+  box.classList.toggle("hidden", !file);
+  box.replaceChildren();
+  if (!file) return;
+  box.append(el("span", {textContent:file.name, dir:"auto"}), iconButton("close", t("remove"), () => setAttachment(null)));
+}
+
+function setState(next, label) {
+  state = next;
+  document.body.dataset.state = next;
+  $("#state").textContent = label || (next === "idle" ? "" : t(next));
+  const mic = $(".mic");
+  const active = next !== "idle";
+  mic.innerHTML = icon(active ? "stop" : "mic");
+  mic.title = mic.ariaLabel = t(active ? "stop" : "mic");
+  $(".send").disabled = next === "thinking" || next === "transcribing";
+}
+
+async function checkConnection() {
+  let key = "online";
+  try {
+    const health = await api("/api/health", {timeout:8000});
+    if (!health.geminiConfigured && !health.openAiConfigured) key = "noKey";
+  } catch {
+    key = navigator.onLine ? "serverDown" : "offline";
+  }
+  if (!$("#dot")) return;
+  $("#dot").dataset.status = key === "online" ? "ok" : "bad";
+  $("#connection").textContent = t(key);
   refreshUsage();
-  refreshAccount();
-}
-
-function feature(id, icon, title, subtitle) {
-  return `<button class="feature" data-feature="${id}"><div>${icon}</div><strong>${title}</strong><small>${subtitle}</small></button>`;
-}
-
-function bindEvents() {
-  document.querySelector("#lang-button").onclick = () => {
-    language = language === "en" ? "ar" : "en";
-    localStorage.setItem("kf-language", language);
-    render();
-  };
-  document.querySelector("#menu-button").onclick = () => document.querySelector("#sidebar").classList.toggle("open");
-  document.querySelector("#new-chat").onclick = () => {
-    currentConversation = null;
-    document.querySelector("#messages").innerHTML = "";
-    document.querySelector("#welcome").classList.remove("hidden");
-  };
-  document.querySelectorAll("[data-feature]").forEach((button) => button.onclick = () => selectFeature(button.dataset.feature));
-  document.querySelector("#send-button").onclick = sendMessage;
-  document.querySelector("#prompt").onkeydown = (event) => {
-    if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendMessage(); }
-  };
-  document.querySelector("#attach-button").onclick = () => document.querySelector("#file-input").click();
-  document.querySelector("#file-input").onchange = (event) => {
-    attachment = event.target.files[0] || null;
-    document.querySelector("#attachment-name").textContent = attachment ? `📎 ${attachment.name}` : "";
-  };
-  document.querySelector("#voice-button").onclick = toggleVoice;
-  document.querySelector("#login-button").onclick = openAuth;
-  document.querySelector("#account-button").onclick = openAuth;
-  document.querySelector("#auth-close").onclick = () => document.querySelector("#auth-modal").classList.add("hidden");
-  document.querySelector("#auth-login").onclick = () => authenticate("login");
-  document.querySelector("#auth-register").onclick = () => authenticate("register");
-  document.querySelector("#account-close").onclick = () => document.querySelector("#auth-modal").classList.add("hidden");
-  document.querySelector("#logout-button").onclick = logout;
-  document.querySelector("#gift-form").onsubmit = redeemGift;
-  document.querySelector("#topup-form").onsubmit = submitTopup;
-  document.querySelector("#owner-refresh").onclick = refreshOwnerDashboard;
-  document.querySelector("#owner-gift-form").onsubmit = createGift;
-}
-
-function selectFeature(feature) {
-  mode = feature;
-  document.querySelector("#welcome").classList.add("hidden");
-  const prompts = {
-    voice: "Starting a real-time voice session...",
-    image: "Describe the image you want to generate.",
-    video: "Describe the video you want to generate.",
-    analyze: "Attach an image or PDF, then describe what you want analyzed.",
-    writing: "Paste or describe what you want to write.",
-    coding: "Describe the code task or paste code to review.",
-    translate: "Enter the text to translate.",
-  };
-  if (feature === "voice") toggleVoice();
-  else if (prompts[feature]) addMessage("assistant", prompts[feature]);
-}
-
-function addMessage(role, content, html = false) {
-  document.querySelector("#welcome").classList.add("hidden");
-  const messages = document.querySelector("#messages");
-  const element = document.createElement("div");
-  element.className = `message ${role}`;
-  element.innerHTML = `<div class="bubble">${html ? content : escapeHtml(content)}</div>`;
-  messages.appendChild(element);
-  messages.scrollTop = messages.scrollHeight;
-  return element.querySelector(".bubble");
-}
-
-function escapeHtml(text) {
-  const div = document.createElement("div");
-  div.textContent = text;
-  return div.innerHTML;
-}
-
-async function sendMessage() {
-  const input = document.querySelector("#prompt");
-  const prompt = input.value.trim();
-  if (!prompt && !attachment) return;
-  if (!token) { openAuth(); return; }
-  addMessage("user", prompt || `Analyze ${attachment.name}`);
-  input.value = "";
-
-  try {
-    let response;
-    if (attachment) {
-      const form = new FormData();
-      form.append("file", attachment);
-      form.append("prompt", prompt || "Analyze this file in detail.");
-      form.append("conversationId", currentConversation || "");
-      response = await api("/api/analyze", {method:"POST", body:form});
-      attachment = null;
-      document.querySelector("#attachment-name").textContent = "";
-    } else if (mode === "image") {
-      response = await api("/api/image", {method:"POST", body:JSON.stringify({prompt})});
-    } else if (mode === "video") {
-      response = await api("/api/video", {method:"POST", body:JSON.stringify({prompt})});
-    } else {
-      response = await api("/api/chat", {method:"POST", body:JSON.stringify({
-        prompt, mode, conversationId:currentConversation
-      })});
-    }
-    const data = await readJson(response);
-    if (!response.ok) throw new Error(data.error || "Request failed");
-    currentConversation = data.conversationId || currentConversation;
-    if (data.imageUrl) addMessage("assistant", `Generated image:<br><img src="${escapeHtml(data.imageUrl)}" alt="Generated image">`, true);
-    else if (data.videoUrl) addMessage("assistant", `Generated video:<br><video controls src="${escapeHtml(data.videoUrl)}"></video>`, true);
-    else addMessage("assistant", data.text || data.message);
-    if (data.jobId) monitorVideo(data.jobId);
-    refreshConversations();
-    refreshUsage();
-  } catch (error) {
-    addMessage("assistant", `Error: ${error.message}`);
-  }
-}
-
-async function monitorVideo(jobId) {
-  const statusMessage = addMessage("assistant",copy[language].videoPending);
-  for (let attempt=0; attempt<60; attempt++) {
-    await new Promise((resolve) => setTimeout(resolve,10_000));
-    try {
-      const response = await api(`/api/video/${encodeURIComponent(jobId)}`);
-      const data = await readJson(response);
-      if (!response.ok) throw new Error(data.error || "Could not check video status");
-      if (data.status === "failed" || data.status === "cancelled") {
-        statusMessage.textContent = `Video ${data.status}.`;
-        return;
-      }
-      if (data.status === "completed" && data.contentUrl) {
-        const contentResponse = await api(data.contentUrl);
-        if (!contentResponse.ok) {
-          const error = await readJson(contentResponse);
-          throw new Error(error.error || "Could not download generated video");
-        }
-        const video = document.createElement("video");
-        video.controls = true;
-        video.src = URL.createObjectURL(await contentResponse.blob());
-        statusMessage.replaceChildren(video);
-        video.scrollIntoView({block:"nearest"});
-        return;
-      }
-      statusMessage.textContent = `${copy[language].videoPending}${data.progress ? ` · ${data.progress}%` : ""}`;
-    } catch (error) {
-      statusMessage.textContent = `Video status error: ${error.message}`;
-      return;
-    }
-  }
-  statusMessage.textContent = "Video generation is taking longer than expected. Check the conversation again later.";
-}
-
-async function openAuth() {
-  document.querySelector("#auth-modal").classList.remove("hidden");
-  document.querySelector("#auth-fields").classList.toggle("hidden",Boolean(token));
-  document.querySelector("#account-panel").classList.toggle("hidden",!token);
-  document.querySelector("#auth-title").textContent = token ? copy[language].account : copy[language].login;
-  if (token && !account) await refreshAccount();
-}
-
-async function authenticate(action) {
-  const name = document.querySelector("#auth-name").value.trim();
-  const email = document.querySelector("#auth-email").value.trim();
-  const password = document.querySelector("#auth-password").value;
-  const status = document.querySelector("#auth-status");
-  status.textContent = "";
-  try {
-    const response = await api(`/api/auth/${action}`, {method:"POST", body:JSON.stringify({name,email,password})});
-    const data = await readJson(response);
-    if (!response.ok) throw new Error(data.error || "Authentication failed");
-    token = data.token;
-    account = data.user;
-    localStorage.setItem("kf-token", token);
-    document.querySelector("#auth-modal").classList.add("hidden");
-    render();
-  } catch (error) { status.textContent = error.message; }
-}
-
-function logout() {
-  if (!window.confirm(copy[language].logoutConfirm)) return;
-  token = "";
-  account = null;
-  currentConversation = null;
-  localStorage.removeItem("kf-token");
-  document.querySelector("#auth-modal").classList.add("hidden");
-  render();
-}
-
-async function refreshAccount() {
-  if (!token) return;
-  try {
-    const response = await api("/api/me");
-    if (response.status === 401) {
-      token = "";
-      account = null;
-      localStorage.removeItem("kf-token");
-      render();
-      return;
-    }
-    const data = await readJson(response);
-    if (!response.ok) throw new Error(data.error || copy[language].accountLoadFailed);
-    account = data;
-    const summary = document.querySelector("#account-summary");
-    if (summary) summary.textContent = `${account.name} · ${account.email} · ${account.plan} · ${account.points} ${copy[language].points}`;
-    document.querySelector("#auth-fields")?.classList.add("hidden");
-    document.querySelector("#account-panel")?.classList.remove("hidden");
-    document.querySelector("#auth-title").textContent = copy[language].account;
-    document.querySelector("#owner-panel")?.classList.toggle("hidden",account.role !== "owner");
-    refreshUserTopups();
-    if (account.role === "owner") refreshOwnerDashboard();
-  } catch (error) {
-    setAccountStatus(error.message || copy[language].apiUnavailable);
-  }
-}
-
-async function redeemGift(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const status = document.querySelector("#account-status");
-  status.textContent = "";
-  try {
-    const response = await api("/api/gifts/redeem",{
-      method:"POST",
-      body:JSON.stringify({code:document.querySelector("#gift-code").value.trim()}),
-    });
-    const data = await readJson(response);
-    if (!response.ok) throw new Error(data.error || "Gift redemption failed");
-    status.textContent = data.message;
-    form.reset();
-    await refreshAccount();
-    await refreshUsage();
-  } catch (error) {
-    status.textContent = error.message || copy[language].apiUnavailable;
-  }
-}
-
-async function submitTopup(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const status = document.querySelector("#account-status");
-  status.textContent = "";
-  try {
-    const response = await api("/api/topups",{
-      method:"POST",
-      body:JSON.stringify({
-        amount:Number(document.querySelector("#topup-amount").value),
-        reference:document.querySelector("#topup-reference").value.trim(),
-      }),
-    });
-    const data = await readJson(response);
-    if (!response.ok) throw new Error(data.error || "Top-up request failed");
-    status.textContent = data.message;
-    form.reset();
-    refreshUserTopups();
-  } catch (error) {
-    status.textContent = error.message || copy[language].apiUnavailable;
-  }
-}
-
-async function refreshUserTopups() {
-  const container = document.querySelector("#user-topups");
-  if (!container || !token) return;
-  try {
-    const response = await api("/api/topups");
-    const rows = await readJson(response);
-    if (!response.ok) throw new Error(rows.error || "Could not load top-up requests");
-    container.replaceChildren();
-    const heading = document.createElement("h3");
-    heading.textContent = copy[language].pendingTopups;
-    container.appendChild(heading);
-    rows.forEach((row) => {
-      const item = document.createElement("p");
-      item.textContent = `${row.amount} · ${row.status} · ${row.created_at}`;
-      container.appendChild(item);
-    });
-  } catch (error) {
-    setAccountStatus(error.message || copy[language].apiUnavailable);
-  }
-}
-
-async function createGift(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const status = document.querySelector("#account-status");
-  status.textContent = "";
-  try {
-    const response = await api("/api/admin/gifts",{
-      method:"POST",
-      body:JSON.stringify({
-        code:document.querySelector("#owner-gift-code").value.trim(),
-        points:Number(document.querySelector("#owner-gift-points").value),
-        plan:document.querySelector("#owner-gift-plan").value || null,
-      }),
-    });
-    const data = await readJson(response);
-    if (!response.ok) throw new Error(data.error || "Could not create gift code");
-    status.textContent = `${copy[language].createGift}: ${data.code}`;
-    form.reset();
-    document.querySelector("#owner-gift-points").value = "0";
-    refreshOwnerDashboard();
-  } catch (error) {
-    status.textContent = error.message || copy[language].apiUnavailable;
-  }
-}
-
-function appendAdminText(container, text) {
-  const row = document.createElement("p");
-  row.textContent = text;
-  container.appendChild(row);
-  return row;
-}
-
-function addAdminButton(parent, text, action) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.textContent = text;
-  button.onclick = action;
-  parent.appendChild(button);
-}
-
-async function refreshOwnerDashboard() {
-  if (account?.role !== "owner") return;
-  const status = document.querySelector("#account-status");
-  try {
-    const [usersResponse,topupsResponse,auditResponse] = await Promise.all([
-      api("/api/admin/users"),api("/api/admin/topups"),api("/api/admin/audit"),
-    ]);
-    const [users,topups,logs] = await Promise.all([
-      readJson(usersResponse),readJson(topupsResponse),readJson(auditResponse),
-    ]);
-    for (const [response,data] of [
-      [usersResponse,users],[topupsResponse,topups],[auditResponse,logs],
-    ]) {
-      if (!response.ok) throw new Error(data.error || "Could not load owner dashboard");
-    }
-    const usersBox = document.querySelector("#owner-users");
-    usersBox.replaceChildren();
-    users.forEach((user) => {
-      const row = appendAdminText(usersBox,`${user.name} · ${user.email} · ${user.plan} · ${user.points} pts`);
-      addAdminButton(row,"Set points",async () => {
-        const value = window.prompt("Set points",String(user.points));
-        if (value === null) return;
-        await ownerRequest(`/api/admin/users/${user.id}/points`,{points:Number(value)});
-      });
-      addAdminButton(row,"Set plan",async () => {
-        const plan = window.prompt("Plan (free or pro)",user.plan === "pro" ? "pro" : "free");
-        if (plan === null) return;
-        await ownerRequest(`/api/admin/users/${user.id}/plan`,{plan});
-      });
-    });
-    const topupsBox = document.querySelector("#owner-topups");
-    topupsBox.replaceChildren();
-    topups.forEach((topup) => {
-      const row = appendAdminText(topupsBox,`#${topup.id} · ${topup.name} · ${topup.amount} points · ${topup.status} · ${topup.reference || ""}`);
-      if (topup.status === "pending") {
-        addAdminButton(row,"Approve",() => ownerRequest(`/api/admin/topups/${topup.id}/approve`,{}));
-        addAdminButton(row,"Reject",() => ownerRequest(`/api/admin/topups/${topup.id}/reject`,{}));
-      }
-    });
-    const auditBox = document.querySelector("#owner-audit");
-    auditBox.replaceChildren();
-    logs.slice(0,100).forEach((log) => appendAdminText(auditBox,`#${log.id} · ${log.action} · ${log.created_at}`));
-  } catch (error) {
-    if (status) status.textContent = error.message || copy[language].apiUnavailable;
-  }
-}
-
-async function ownerRequest(path,body) {
-  const status = document.querySelector("#account-status");
-  try {
-    const response = await api(path,{method:"POST",body:JSON.stringify(body)});
-    const data = response.status === 204 ? {} : await readJson(response);
-    if (!response.ok) throw new Error(data.error || "Owner action failed");
-    status.textContent = data.message || "Updated";
-    await refreshOwnerDashboard();
-    await refreshUsage();
-  } catch (error) {
-    status.textContent = error.message || copy[language].apiUnavailable;
-  }
-}
-
-function setAccountStatus(message) {
-  const status = document.querySelector("#account-status");
-  if (status) status.textContent = message;
 }
 
 async function refreshUsage() {
-  const usage = document.querySelector("#usage");
-  if (!usage) return;
-  if (!token) { usage.textContent = copy[language].signInRequired; return; }
+  if (!session.token) { $("#usage").textContent = ""; return; }
   try {
-    const response = await api("/api/usage");
-    const data = await readJson(response);
-    if (!response.ok) throw new Error(data.error || copy[language].accountLoadFailed);
-    usage.textContent = data.plan === "free"
-      ? `Free plan · ${data.remainingToday} / ${data.limit} uses left today`
-      : `${data.plan} · ${data.points} points`;
-  } catch {
-    usage.textContent = copy[language].apiUnavailable;
+    const usage = await api("/api/usage", {timeout:8000});
+    $("#usage").textContent = usage.plan === "free"
+      ? `· ${usage.remainingToday}/${usage.limit} ${t("left")}`
+      : `· ${usage.plan} · ${usage.points} ${t("points")}`;
+  } catch (error) {
+    if (error.status === 401) { session.set(""); $("#usage").textContent = ""; }
   }
 }
 
-async function refreshConversations() {
-  const container = document.querySelector("#conversations");
-  if (!container) return;
-  container.innerHTML = "";
-  if (!token) return;
+export function explain(error) {
+  const e = t("errors");
+  const message = error.message || "";
+  if (e[error.code]) return e[error.code];
+  if (/no quota/i.test(message)) return e.quota;
+  if (/daily limit/i.test(message)) return e.daily;
+  if (/per day/i.test(message)) return e.providerDaily;
+  if (/high demand|rate limit|too many|quota/i.test(message)) return e.busy;
+  if (/timed out/i.test(message)) return e.timeout;
+  if (/incorrect email/i.test(message)) return e.credentials;
+  if (/session expired|account no longer/i.test(message)) return e.expired;
+  if (/already exists/i.test(message)) return e.exists;
+  if (/file type/i.test(message)) return e.fileType;
+  return message;
+}
+
+// ---------- messages ----------
+
+function scrollDown() {
+  const box = $("#messages");
+  box.scrollTop = box.scrollHeight;
+}
+
+function richText(text) {
+  const parts = text.split(/```[\w+-]*\n?/);
+  return parts.map((part, index) => {
+    if (index % 2 === 0) return part.trim() && el("div", {className:"text", dir:"auto", textContent:part.trim()});
+    const code = part.replace(/\n$/, "");
+    return el("div", {className:"code"},
+      el("button", {type:"button", textContent:t("copy"), onclick:() => act(() => copyText(code), "copied")}),
+      el("pre", {dir:"ltr", textContent:code}));
+  }).filter(Boolean);
+}
+
+async function act(operation, done) {
   try {
-    const response = await api("/api/conversations");
-    const conversations = await readJson(response);
-    if (!response.ok) throw new Error(conversations.error || "Could not load conversations");
-    conversations.forEach((conversation) => {
-      const button = document.createElement("button");
-      button.className = "conversation";
-      button.textContent = conversation.title;
-      button.onclick = () => loadConversation(conversation.id);
-      container.appendChild(button);
-    });
+    const outcome = await operation();
+    toast(t(outcome || done));
   } catch (error) {
-    container.textContent = error.message || copy[language].apiUnavailable;
+    if (error.name !== "AbortError") toast(t("actionFailed"), true);
+  }
+}
+
+function toast(message, bad) {
+  document.querySelector(".toast")?.remove();
+  const node = el("div", {className:`toast${bad ? " bad" : ""}`, textContent:message, role:"status"});
+  document.body.append(node);
+  setTimeout(() => node.remove(), 2500);
+}
+
+function itemsFor(result) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  if (result.file) return {name:result.file.name, text:result.file.content};
+  if (result.imageUrl) return {name:`kairoforge-${stamp}.${/^data:image\/jpe?g/.test(result.imageUrl) ? "jpg" : "png"}`, url:result.imageUrl};
+  return {name:`kairoforge-${stamp}.txt`, text:result.text};
+}
+
+const actionButton = (label, onclick) => el("button", {type:"button", textContent:t(label), onclick});
+
+function addMessage(role, result) {
+  $("#welcome")?.classList.add("hidden");
+  const bubble = el("div", {className:"bubble"}, ...richText(result.text || ""));
+  if (result.imageUrl) bubble.append(el("img", {src:result.imageUrl, alt:result.imagePrompt || "", onload:scrollDown}));
+  if (result.file) bubble.append(el("div", {className:"file-card"},
+    el("strong", {textContent:result.file.name, dir:"auto"}), el("pre", {dir:"auto", textContent:result.file.content.slice(0, 600)})));
+  if (role === "assistant" && !result.error) {
+    const item = () => itemsFor(result);
+    bubble.append(el("div", {className:"actions"},
+      actionButton("copy", () => act(() => copyText(result.file?.content || result.text), "copied")),
+      actionButton("share", () => act(() => share(item()), "shared")),
+      actionButton("save", () => act(() => save(item()), "saved")),
+      actionButton("play", () => { endVoice(); speakReply(result.text, turn); })));
+  }
+  $("#messages").append(el("article", {className:`message ${role}${result.error ? " error" : ""}`}, bubble));
+  scrollDown();
+}
+
+function notice(text, error = false) {
+  addMessage("assistant", {text, error});
+}
+
+// ---------- the turn: request, show, act, speak, listen again ----------
+
+function endVoice() {
+  turn++;
+  voiceSession = false;
+  recording?.cancel();
+  recording = null;
+  controller?.abort();
+  controller = null;
+  stopSpeaking();
+  setState("idle");
+}
+
+function micPressed() {
+  if (state === "listening") {
+    voiceSession = false;
+    recording?.stop();   // send what was said so far, then don't reopen
+    return;
+  }
+  if (state !== "idle") return endVoice();
+  if (!session.token) return openSettings();
+  voiceSession = true;
+  startListening();
+}
+
+async function startListening() {
+  const mine = ++turn;
+  stopSpeaking();
+  setState("listening");
+  let current;
+  try {
+    current = await listen((level) => $("#wave").style.setProperty("--level", level));
+    if (mine !== turn) return current.cancel();
+    recording = current;
+    const audio = await current.done;
+    recording = null;
+    if (mine !== turn) return;
+    if (!audio) {
+      if (voiceSession) notice(t("noSpeech"));
+      return endVoice();
+    }
+    setState("transcribing");
+    controller = new AbortController();
+    const form = new FormData();
+    form.append("language", prefs.language);
+    form.append("file", audio, "speech.wav");
+    const {text} = await api("/api/voice/transcribe", {form, signal:controller.signal, timeout:100_000});
+    if (mine !== turn) return;
+    if (!text) { notice(t("noSpeech")); return endVoice(); }
+    if (/^(توقف|اسكت|كافي|وقف|stop|be quiet)[\s.!؟،]*$/i.test(text.trim())) {
+      addMessage("user", {text});
+      return endVoice();
+    }
+    await runTurn(text, true);
+  } catch (error) {
+    current?.cancel();
+    if (mine !== turn || error.code === "cancel") return;
+    endVoice();
+    const microphone = {NotAllowedError:"micDenied", SecurityError:"micDenied", NotFoundError:"micMissing", NotReadableError:"micMissing", NotSupportedError:"micUnsupported"}[error.name];
+    notice(microphone ? t(microphone) : `${t("failed")}: ${explain(error)}`, true);
+  }
+}
+
+function submit() {
+  const input = $("#prompt");
+  const text = input.value.trim();
+  if ((!text && !attachment) || state === "thinking" || state === "transcribing") return;
+  if (!session.token) return openSettings();
+  endVoice();
+  input.value = "";
+  input.style.height = "auto";
+  runTurn(text, false);
+}
+
+async function runTurn(text, spoken) {
+  const mine = ++turn;
+  const file = attachment;
+  if (file) setAttachment(null);
+  const prompt = text || t("analyze");
+  addMessage("user", {text:file ? `${prompt}\n📎 ${file.name}` : prompt});
+  setState("thinking");
+  controller = new AbortController();
+  try {
+    let result;
+    const context = {language:prefs.language, conversationId:conversationId || ""};
+    if (file) {
+      const form = new FormData();
+      Object.entries({...context, prompt}).forEach(([key, value]) => form.append(key, value));
+      form.append("file", file);
+      result = await api("/api/analyze", {form, signal:controller.signal});
+    } else {
+      result = await api("/api/chat", {json:{...context, prompt}, signal:controller.signal});
+    }
+    if (mine !== turn) return;
+    conversationId = result.conversationId || conversationId;
+    const previous = lastResult;
+    addMessage("assistant", result);
+    refreshUsage();
+    if (!result.command) lastResult = result;
+    if (result.preferences) applyPreferences(result.preferences);
+    if (result.command && !await runCommand(result.command, previous)) return;
+    if (spoken || prefs.readAloud) await speakReply(result.text, mine);
+    if (mine !== turn) return;
+    if (spoken && voiceSession && prefs.handsFree) return startListening();
+    voiceSession = false;
+    setState("idle");
+  } catch (error) {
+    if (mine !== turn || error.code === "cancel") return;
+    voiceSession = false;
+    setState("idle");
+    if (file) setAttachment(file);
+    notice(`${t("failed")}: ${explain(error)}`, true);
+    if (error.status === 401) { session.set(""); openSettings(); }
+    checkConnection();
+  }
+}
+
+const speakable = (text) => text
+  .replace(/```[\s\S]*?```/g, " ")
+  .replace(/https?:\/\/\S+/g, " ")
+  .replace(/[*_#`>|]/g, "")
+  .trim()
+  .slice(0, 1500);
+
+async function speakReply(reply, mine) {
+  const text = speakable(reply || "");
+  if (!text) return;
+  setState("speaking", t("preparingVoice"));
+  controller = new AbortController();
+  try {
+    const audio = await api("/api/voice/speak", {json:{text, voice:prefs.voice, language:prefs.language}, blob:true, signal:controller.signal, timeout:100_000});
+    if (mine !== turn) return;
+    setState("speaking");
+    await playBlob(audio, prefs.rate);
+  } catch (error) {
+    if (mine !== turn || error.code === "cancel") return;
+    const lang = /[\u0600-\u06FF]/.test(text) ? "ar" : "en";
+    setState("speaking");
+    await deviceSpeak(text, lang, prefs.rate).catch(() => toast(`${t("noVoice")}: ${explain(error)}`, true));
+  }
+  if (mine === turn && !voiceSession) setState("idle");
+}
+
+function savePrefs(change) {
+  prefs = {...prefs, ...change};
+  localStorage.setItem("kf-prefs", JSON.stringify(prefs));
+}
+
+function applyPreferences({language, voice, speed}) {
+  const change = {};
+  if (LANGUAGE_NAMES.some(([id]) => id === language)) change.language = language;
+  if (voice === "male" || voice === "female") change.voice = voice;
+  if (speed) change.rate = speed === "normal" ? 1 : Math.min(1.5, Math.max(0.7, prefs.rate + (speed === "faster" ? 0.15 : -0.15)));
+  savePrefs(change);
+}
+
+/** Returns false when the command ends the turn. */
+async function runCommand(command, previous) {
+  if (command === "stop_listening") { endVoice(); return false; }
+  if (command === "new_chat") { newChat(); return false; }
+  if (command === "open_history") { endVoice(); openHistory(); return false; }
+  if (command === "open_settings") { endVoice(); openSettings(); return false; }
+  if (command === "delete_conversation") { endVoice(); if (conversationId) await deleteConversation(conversationId); return false; }
+  const operation = {save_last:[save, "saved"], share_last:[share, "shared"], copy_last:[(item) => copyText(item.text || item.url), "copied"]}[command];
+  if (operation) {
+    if (!previous) toast(t("nothingYet"), true);
+    else await act(() => operation[0](itemsFor(previous)), operation[1]);
+  }
+  return true;
+}
+
+// ---------- the sheet: history and settings stay on the same screen ----------
+
+function openSheet(title, ...content) {
+  const sheet = $("#sheet");
+  sheet.replaceChildren(
+    el("div", {className:"sheet-head"}, el("h2", {textContent:title}), iconButton("close", t("close"), () => sheet.close())),
+    ...content);
+  if (!sheet.open) sheet.showModal();
+}
+
+function newChat() {
+  endVoice();
+  conversationId = null;
+  lastResult = null;
+  setAttachment(null);
+  [...document.querySelectorAll(".message")].forEach((node) => node.remove());
+  $("#welcome").classList.remove("hidden");
+}
+
+async function deleteConversation(id) {
+  if (!window.confirm(t("confirmDelete"))) return false;
+  try {
+    await api(`/api/conversations/${id}`, {method:"DELETE"});
+    if (id === conversationId) newChat();
+    return true;
+  } catch (error) {
+    toast(explain(error), true);
+    return false;
   }
 }
 
 async function loadConversation(id) {
-  currentConversation = id;
-  document.querySelector("#welcome").classList.add("hidden");
-  document.querySelector("#messages").innerHTML = "";
   try {
-    const response = await api(`/api/conversations/${id}`);
-    const messages = await readJson(response);
-    if (!response.ok) throw new Error(messages.error || "Could not load conversation");
-    messages.forEach((message) => addMessage(message.role, message.content));
+    const messages = await api(`/api/conversations/${id}`);
+    newChat();
+    conversationId = id;
+    for (const message of messages) {
+      const image = message.content.match(/!\[([^\]]*)\]\(((?:data:image\/|https:)[^)]+)\)/);
+      const result = image
+        ? {text:message.content.replace(image[0], "").trim(), imageUrl:image[2], imagePrompt:image[1]}
+        : {text:message.role === "user" ? message.content.replace(/\n<file>[\s\S]*<\/file>\n\nUser request:/, "\n") : message.content};
+      addMessage(message.role === "user" ? "user" : "assistant", result);
+      if (message.role === "assistant") lastResult = result;
+    }
+    $("#sheet").close();
   } catch (error) {
-    addMessage("assistant",error.message || copy[language].apiUnavailable);
+    toast(explain(error), true);
   }
 }
 
-async function toggleVoice() {
-  const button = document.querySelector("#voice-button");
-  if (voicePeer) {
-    voiceStream?.getTracks().forEach((track) => track.stop());
-    voicePeer.close();
-    voicePeer = null;
-    voiceStream = null;
-    button.classList.remove("recording");
-    addMessage("assistant", "Voice session ended.");
-    return;
-  }
-  if (!token) { openAuth(); return; }
+async function openHistory() {
+  if (!session.token) return openSettings();
+  const list = el("div", {className:"list"}, el("p", {textContent:"…"}));
+  openSheet(t("history"),
+    el("button", {type:"button", className:"primary wide", textContent:t("newChat"), onclick:() => { newChat(); $("#sheet").close(); }}),
+    list);
   try {
-    button.classList.add("recording");
-    document.querySelector("#welcome").classList.add("hidden");
-    const sessionResponse = await api("/api/voice/session", {method:"POST", body:"{}"});
-    const session = await readJson(sessionResponse);
-    if (!sessionResponse.ok) throw new Error(session.error || "Could not create voice session");
-
-    voiceStream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
-    voicePeer = new RTCPeerConnection();
-    voiceStream.getTracks().forEach((track) => voicePeer.addTrack(track, voiceStream));
-    voicePeer.ontrack = (event) => {
-      let audio = document.querySelector("#realtime-audio");
-      if (!audio) {
-        audio = document.createElement("audio");
-        audio.id = "realtime-audio";
-        audio.autoplay = true;
-        document.body.appendChild(audio);
-      }
-      audio.srcObject = event.streams[0];
-    };
-    const offer = await voicePeer.createOffer();
-    await voicePeer.setLocalDescription(offer);
-    const sdpResponse = await fetch(`${session.apiBase}/v1/realtime/calls`, {
-      method:"POST",
-      headers:{
-        Authorization:`Bearer ${session.clientSecret}`,
-        "Content-Type":"application/sdp",
-      },
-      body:offer.sdp,
-    });
-    if (!sdpResponse.ok) throw new Error(`Realtime connection failed: ${sdpResponse.status}`);
-    await voicePeer.setRemoteDescription({type:"answer", sdp:await sdpResponse.text()});
-    addMessage("assistant", "Voice session active. Speak naturally; use the microphone button to end.");
+    const rows = await api("/api/conversations");
+    list.replaceChildren(...rows.map((row) => {
+      const item = el("div", {className:"row"},
+        el("button", {type:"button", className:"title", dir:"auto", textContent:row.title, onclick:() => loadConversation(row.id)}),
+        el("button", {type:"button", textContent:t("remove_chat"), onclick:async () => { if (await deleteConversation(row.id)) item.remove(); }}));
+      return item;
+    }));
+    if (!rows.length) list.append(el("p", {textContent:t("noHistory")}));
   } catch (error) {
-    button.classList.remove("recording");
-    voicePeer?.close();
-    voicePeer = null;
-    voiceStream?.getTracks().forEach((track) => track.stop());
-    voiceStream = null;
-    voicePeer = null;
-    addMessage("assistant", `Voice error: ${error.message}`);
+    list.replaceChildren(el("p", {textContent:explain(error)}));
   }
 }
+
+function field(label, control) {
+  return el("label", {}, el("span", {textContent:label}), control);
+}
+
+function select(options, value, onchange) {
+  const node = el("select", {onchange:(event) => onchange(event.target.value)},
+    ...options.map(([id, name]) => el("option", {value:id, textContent:name})));
+  node.value = value;
+  return node;
+}
+
+function toggle(label, key) {
+  return el("label", {className:"toggle"}, el("span", {textContent:label}),
+    el("input", {type:"checkbox", checked:prefs[key], onchange:(event) => savePrefs({[key]:event.target.checked})}));
+}
+
+function openSettings() {
+  const speed = el("input", {type:"range", min:"0.7", max:"1.5", step:"0.05", value:String(prefs.rate), oninput:(event) => savePrefs({rate:Number(event.target.value)})});
+  const voiceControls = el("section", {className:"settings"},
+    field(t("language"), select(LANGUAGE_NAMES, prefs.language, (language) => savePrefs({language}))),
+    field(t("voice"), select([["male", t("male")], ["female", t("female")]], prefs.voice, (voice) => savePrefs({voice}))),
+    field(t("speed"), speed),
+    toggle(t("readAloud"), "readAloud"),
+    toggle(t("handsFree"), "handsFree"),
+    field(t("ui"), select([["ar", "العربية"], ["en", "English"]], ui, (value) => {
+      ui = value;
+      localStorage.setItem("kf-language", ui);
+      endVoice();
+      const kept = [...document.querySelectorAll(".message")];
+      render();
+      if (kept.length) { $("#welcome").classList.add("hidden"); $("#messages").append(...kept); }
+      openSettings();
+    })));
+  const account = accountSection({
+    t, explain,
+    onSignedIn:() => { openSettings(); checkConnection(); },
+    onSignedOut:() => { newChat(); openSettings(); checkConnection(); },
+  });
+  const about = el("p", {className:"about"}, `${t("about")}\n${t("developer")}`);
+  openSheet(t("settings"), ...(session.token ? [voiceControls, account] : [account, voiceControls]), about);
+}
+
+// Releasing the microphone when the app goes to the background keeps sessions from piling up.
+document.addEventListener("visibilitychange", () => { if (document.hidden && state !== "idle" && state !== "thinking") endVoice(); });
+window.addEventListener("online", checkConnection);
+window.addEventListener("offline", checkConnection);
+setInterval(() => { if (!document.hidden) checkConnection(); }, 60_000);
 
 render();

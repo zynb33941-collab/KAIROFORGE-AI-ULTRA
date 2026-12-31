@@ -5,6 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import {rmSync} from "node:fs";
 import {fileURLToPath} from "node:url";
+import {languageCommand, developerAnswer, DEVELOPER_ANSWER_AR, DEVELOPER_ANSWER_EN} from "../server/assistant.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here,"..");
@@ -50,6 +51,7 @@ test("API auth, authorization, AI routes, account persistence and admin actions"
       OWNER_PASSWORD:"OwnerPassword123!",
       GEMINI_API_KEY:"test-gemini-key",
       OPENAI_API_KEY:"test-openai-key",
+      ENABLE_VIDEO:"true",
     },
     stdio:["ignore","ignore","pipe"],
   });
@@ -64,7 +66,7 @@ test("API auth, authorization, AI routes, account persistence and admin actions"
   await waitForServer(server,endpoint(port,"/api/health"));
 
   const health = await fetch(endpoint(port,"/api/health")).then((response) => response.json());
-  assert.deepEqual(health,{status:"ok",database:"ok",geminiConfigured:true,openAiConfigured:true});
+  assert.deepEqual(health,{status:"ok",database:"ok",geminiConfigured:true,openAiConfigured:true,imageConfigured:true});
 
   const ownerLogin = await jsonRequest(port,"/api/auth/login",{
     method:"POST",body:{email:"owner@example.com",password:"OwnerPassword123!"},
@@ -190,6 +192,39 @@ test("API auth, authorization, AI routes, account persistence and admin actions"
   assert.equal((await jsonRequest(port,"/api/usage",{token:quotaUser.data.token})).data.remainingToday,0);
 
   assert.equal((await jsonRequest(port,"/api/admin/audit",{token:ownerToken})).response.status,200);
+
+  // Assistant actions
+  const ask = (prompt) => jsonRequest(port,"/api/chat",{method:"POST",token:ownerToken,body:{prompt}});
+  assert.equal((await ask("منو طورك؟")).data.text,DEVELOPER_ANSWER_AR);
+  assert.deepEqual((await ask("تكلم بالإنجليزية")).data.preferences,{language:"en"});
+  assert.equal((await ask("make me a file")).data.file.name,".._a b.md");
+
+  const docx = new FormData();
+  docx.append("file",new Blob(["not a zip"]),"broken.docx");
+  assert.equal((await jsonRequest(port,"/api/analyze",{method:"POST",token:ownerToken,form:docx})).response.status,415);
+
+  // Voice
+  const speech = new FormData();
+  speech.append("file",new Blob(["RIFF"],{type:"audio/wav"}),"speech.wav");
+  assert.equal((await jsonRequest(port,"/api/voice/transcribe",{method:"POST",token:ownerToken,form:speech})).data.text,"مرحبا");
+  assert.equal((await jsonRequest(port,"/api/voice/transcribe",{method:"POST",form:speech})).response.status,401);
+  const speak = (text) => fetch(endpoint(port,"/api/voice/speak"),{method:"POST",
+    headers:{Authorization:`Bearer ${ownerToken}`,"Content-Type":"application/json"},body:JSON.stringify({text,voice:"female"})});
+  for (const text of ["hello","quota please"]) { // the second one falls back to the next voice model
+    const audio = await speak(text);
+    assert.equal(audio.status,200);
+    assert.equal(Buffer.from(await audio.arrayBuffer()).toString("latin1",0,4),"RIFF");
+  }
+  assert.equal((await speak("")).status,400);
+});
+
+test("language commands and developer identity", () => {
+  assert.equal(languageCommand("احچي بالبصراوي").language,"ar-IQ-basra");
+  assert.equal(languageCommand("تكلم باللهجة العراقية").language,"ar-IQ");
+  assert.equal(languageCommand("ارجع للعربية").language,"ar");
+  assert.equal(languageCommand("تكلم عن تاريخ العراق"),null);
+  assert.equal(developerAnswer("who made you?","en"),DEVELOPER_ANSWER_EN);
+  assert.equal(developerAnswer("who made the first computer?","en"),null);
 });
 
 test("production server refuses unsafe security defaults", async () => {
